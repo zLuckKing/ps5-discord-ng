@@ -56,9 +56,6 @@ jobs:
             fi
           done
 
-          echo "[patch2] header apos sed:"
-          grep -nE 'h264bsdPic(Width|Height|SizeInMbs)' src/h264bsd_decoder.h || true
-
           OBJDIR=build_ps5
           mkdir -p "$OBJDIR"
           for f in src/*.c; do
@@ -96,7 +93,7 @@ jobs:
           export RANLIB=/opt/ps5-payload-sdk/bin/prospero-ranlib
 
           make -j$(nproc) \
-            OS=freebsd \
+            OS=linux \
             ARCH=x86_64 \
             CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
             ENABLEASM=No \
