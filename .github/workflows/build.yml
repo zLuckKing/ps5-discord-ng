@@ -30,6 +30,10 @@ jobs:
           sudo tar xf ps5-payload-dev.tar.gz -C /
           echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> $GITHUB_ENV
           test -f /opt/ps5-payload-sdk/toolchain/prospero.sh
+          echo "=== toolchain dir ==="
+          ls -la /opt/ps5-payload-sdk/toolchain/ || true
+          echo "=== bin dir (first 30) ==="
+          ls -la /opt/ps5-payload-sdk/bin/ | head -30 || true
 
       - name: Build OpenH264 (decoder + encoder)
         run: |
@@ -104,6 +108,15 @@ jobs:
           chmod +x /tmp/shims/prospero-cmake
           sudo mv /opt/ps5-payload-sdk/bin/prospero-cmake /opt/ps5-payload-sdk/bin/prospero-cmake.real
           sudo ln -sf /tmp/shims/prospero-cmake /opt/ps5-payload-sdk/bin/prospero-cmake
+
+          # Fallback: symlink toolchain file for the possible mis-derived names
+          if [ -f /opt/ps5-payload-sdk/toolchain/prospero-cmake.cmake ]; then
+            sudo ln -sf prospero-cmake.cmake /opt/ps5-payload-sdk/toolchain/prospero-cmak.cmake
+            sudo ln -sf prospero-cmake.cmake /opt/ps5-payload-sdk/toolchain/prospero-cmake.real.cmake
+            sudo ln -sf prospero-cmake.cmake /opt/ps5-payload-sdk/toolchain/prospero-cmake.real
+          fi
+          echo "=== toolchain files ==="
+          ls -la /opt/ps5-payload-sdk/toolchain/
 
       - name: Patch stream_avcap.c (OpenH264 v2.6.0 API + newline)
         run: |
