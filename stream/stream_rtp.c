@@ -612,6 +612,7 @@ static void rtx_send_nacks(stream_rtp_t *r, const uint16_t *nacks, size_t count)
 static int rtcp_send_encrypted(stream_rtp_t *r, const uint8_t *plain, size_t plen) {
     uint8_t pkt[8 + 1400 + 16 + 4];
     if (plen > 1400) return -1;
+        memcpy(pkt, plain, 8);
 
     pthread_mutex_lock(&r->tx_mtx);
     if (!r->has_key || r->fd < 0) {
