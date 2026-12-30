@@ -23,7 +23,7 @@ jobs:
           wget -O /tmp/ps5-payload-sdk.zip \
             https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
           mkdir -p "$HOME/ps5-payload-sdk"
-          unzip -q /tmp/ps5-payload-sdk.zip -d "$HOME/ps5-payload-sdk"
+          unzip -q /tmp/ps5-payload-sdk.zip -d "$HOME"
           chmod +x "$HOME/ps5-payload-sdk/bin/"* || true
           # DEPENDENCIES.md: release v0.50 is too old (missing FW 14.x support).
           # If the latest release still fails, build the SDK from source instead:
