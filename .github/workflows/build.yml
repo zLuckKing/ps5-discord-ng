@@ -30,10 +30,6 @@ jobs:
           sudo tar xf ps5-payload-dev.tar.gz -C /
           echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> $GITHUB_ENV
           test -f /opt/ps5-payload-sdk/toolchain/prospero.sh
-          echo "=== toolchain dir ==="
-          ls -la /opt/ps5-payload-sdk/toolchain/ || true
-          echo "=== bin dir (first 30) ==="
-          ls -la /opt/ps5-payload-sdk/bin/ | head -30 || true
 
       - name: Build OpenH264 (decoder + encoder)
         run: |
@@ -88,35 +84,59 @@ jobs:
           sudo ln -sf /tmp/shims/prospero-clang /opt/ps5-payload-sdk/bin/prospero-clang
           sudo ln -sf /tmp/shims/prospero-clang++ /opt/ps5-payload-sdk/bin/prospero-clang++
 
-          cat > /tmp/shims/prospero-cmake <<'CMAKE_EOF'
+          echo "=== toolchain dir ==="
+          sudo ls -la /opt/ps5-payload-sdk/toolchain/ || true
+
+          REAL_TC=$(sudo find /opt/ps5-payload-sdk/toolchain/ -maxdepth 1 \
+                        -name '*.cmake' 2>/dev/null | head -1 || true)
+          echo "REAL_TC=$REAL_TC"
+          if [ -z "$REAL_TC" ]; then
+            echo "ERROR: no .cmake file in toolchain dir"
+            sudo ls -la /opt/ps5-payload-sdk/toolchain/ || true
+            exit 1
+          fi
+
+          for name in prospero-cmak.cmake prospero-cmake.cmake \
+                      prospero-cmake.real.cmake prospero-cmake.rea.cmake \
+                      prospero-cmak.real.cmake prospero-cmak.rea.cmake; do
+            target="/opt/ps5-payload-sdk/toolchain/$name"
+            if ! sudo test -e "$target"; then
+              sudo ln -sf "$REAL_TC" "$target"
+              echo "symlink: $target -> $REAL_TC"
+            fi
+          done
+
+          if [ ! -e /opt/ps5-payload-sdk/bin/prospero-cmake.orig ]; then
+            sudo mv /opt/ps5-payload-sdk/bin/prospero-cmake /opt/ps5-payload-sdk/bin/prospero-cmake.orig
+          fi
+          CMAKE_BIN=$(command -v cmake || true)
+          if [ -z "$CMAKE_BIN" ]; then CMAKE_BIN=/usr/local/bin/cmake; fi
+          echo "CMAKE_BIN=$CMAKE_BIN"
+
+          cat > /tmp/custom-prospero-cmake.sh <<SCRIPT_EOF
           #!/bin/bash
-          REAL=/opt/ps5-payload-sdk/bin/prospero-cmake.real
+          CMAKE_BIN="$CMAKE_BIN"
+          TOOLCHAIN_FILE="$REAL_TC"
+          ARGS=()
           INSTALL_PREFIX=""
-          for arg in "$@"; do
-            case "$arg" in
-              -DCMAKE_INSTALL_PREFIX=*)
-                INSTALL_PREFIX="${arg#-DCMAKE_INSTALL_PREFIX=}"
-                ;;
+          for arg in "\$@"; do
+            ARGS+=("\$arg")
+            case "\$arg" in
+              -DCMAKE_INSTALL_PREFIX=*) INSTALL_PREFIX="\${arg#-DCMAKE_INSTALL_PREFIX=}" ;;
             esac
           done
-          if [ -n "$INSTALL_PREFIX" ]; then
-            exec "$REAL" "$@" "-DCMAKE_STAGING_PREFIX=$INSTALL_PREFIX"
-          else
-            exec "$REAL" "$@"
+          EXTRA=("-DCMAKE_TOOLCHAIN_FILE=\$TOOLCHAIN_FILE")
+          if [ -n "\$INSTALL_PREFIX" ]; then
+            EXTRA+=("-DCMAKE_STAGING_PREFIX=\$INSTALL_PREFIX")
           fi
-          CMAKE_EOF
-          chmod +x /tmp/shims/prospero-cmake
-          sudo mv /opt/ps5-payload-sdk/bin/prospero-cmake /opt/ps5-payload-sdk/bin/prospero-cmake.real
-          sudo ln -sf /tmp/shims/prospero-cmake /opt/ps5-payload-sdk/bin/prospero-cmake
+          exec "\$CMAKE_BIN" "\${EXTRA[@]}" "\${ARGS[@]}"
+          SCRIPT_EOF
+          sudo install -m 0755 /tmp/custom-prospero-cmake.sh /opt/ps5-payload-sdk/bin/prospero-cmake
 
-          # Fallback: symlink toolchain file for the possible mis-derived names
-          if [ -f /opt/ps5-payload-sdk/toolchain/prospero-cmake.cmake ]; then
-            sudo ln -sf prospero-cmake.cmake /opt/ps5-payload-sdk/toolchain/prospero-cmak.cmake
-            sudo ln -sf prospero-cmake.cmake /opt/ps5-payload-sdk/toolchain/prospero-cmake.real.cmake
-            sudo ln -sf prospero-cmake.cmake /opt/ps5-payload-sdk/toolchain/prospero-cmake.real
-          fi
-          echo "=== toolchain files ==="
-          ls -la /opt/ps5-payload-sdk/toolchain/
+          echo "=== prospero-cmake replaced ==="
+          sudo head -20 /opt/ps5-payload-sdk/bin/prospero-cmake
+          echo "=== final toolchain dir ==="
+          sudo ls -la /opt/ps5-payload-sdk/toolchain/
 
       - name: Patch stream_avcap.c (OpenH264 v2.6.0 API + newline)
         run: |
@@ -148,6 +168,8 @@ jobs:
           export PKG_CONFIG_PATH="$HOME/dave-ps5-test/prefix/lib/pkgconfig:$HOME/dave-ps5-test/prefix/share/pkgconfig:${PKG_CONFIG_PATH:-}"
           mkdir -p "$HOME/dave-ps5-test/prefix/include" \
                    "$HOME/dave-ps5-test/prefix/lib"
+          echo "=== env vars related to cmake ==="
+          env | grep -i cmake || echo "(none)"
           command -v prospero-cmake
           bash probes/build_dave_test.sh
 
