@@ -29,45 +29,37 @@ jobs:
           echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> $GITHUB_ENV
           test -f /opt/ps5-payload-sdk/toolchain/prospero.sh
 
-      - name: Build OpenH264 (decoder + encoder, Main/CABAC -> Constrained Baseline/CAVLC)
+      - name: Build OpenH264 (decoder + encoder)
         run: |
           set -euo pipefail
           OH264_DIR=.deps/openh264
           git clone --depth 1 --branch v2.6.0 \
             https://github.com/cisco/openh264.git "$OH264_DIR"
           cd "$OH264_DIR"
-
           export PATH="/opt/ps5-payload-sdk/bin:$PATH"
           source /opt/ps5-payload-sdk/toolchain/prospero.sh
           export CC=/opt/ps5-payload-sdk/bin/prospero-clang
           export CXX=/opt/ps5-payload-sdk/bin/prospero-clang++
           export AR=/opt/ps5-payload-sdk/bin/prospero-ar
           export RANLIB=/opt/ps5-payload-sdk/bin/prospero-ranlib
-
-          make -j$(nproc) \
-            OS=linux ARCH=x86_64 \
+          make -j$(nproc) OS=linux ARCH=x86_64 \
             CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
             ENABLEASM=No BUILDTYPE=Release
-
-          if ! make libopenh264.a \
-            OS=linux ARCH=x86_64 \
-            CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
-            ENABLEASM=No BUILDTYPE=Release; then
-            echo "[openh264] libopenh264.a target falhou; criando manualmente"
+          if ! make libopenh264.a OS=linux ARCH=x86_64 \
+              CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
+              ENABLEASM=No BUILDTYPE=Release; then
             find codec -name '*.o' | xargs "$AR" rcs libopenh264.a
           fi
-
           ls -la libopenh264.a
           mkdir -p "$GITHUB_WORKSPACE/.deps/local/lib" \
                    "$GITHUB_WORKSPACE/.deps/local/include/openh264"
           cp libopenh264.a "$GITHUB_WORKSPACE/.deps/local/lib/"
           cp codec/api/wels/*.h "$GITHUB_WORKSPACE/.deps/local/include/openh264/"
 
-      - name: Install compiler wrappers (auto-inject -I/-L/-l)
+      - name: Install compiler wrappers
         run: |
           set -euo pipefail
           mkdir -p /tmp/shims
-
           cat > /tmp/shims/prospero-clang <<'WRAPPER_EOF'
           #!/bin/bash
           REAL=/opt/ps5-payload-sdk/bin/prospero-clang.real
@@ -82,45 +74,46 @@ jobs:
             exec "$REAL" "${INCS[@]}" "$@" "${LIBS[@]}"
           fi
           WRAPPER_EOF
-
-          sed 's|/opt/ps5-payload-sdk/bin/prospero-clang\b|/opt/ps5-payload-sdk/bin/prospero-clang++|' \
-            /tmp/shims/prospero-clang > /tmp/shims/prospero-clang++
-
+          sed 's|prospero-clang\b|prospero-clang++|' /tmp/shims/prospero-clang > /tmp/shims/prospero-clang++
           chmod +x /tmp/shims/prospero-clang /tmp/shims/prospero-clang++
-
-          # Substitui os binarios reais pelos wrappers. Assim qualquer
-          # chamada (env var, PATH ou path hardcoded) passa pelo wrapper.
-          sudo mv /opt/ps5-payload-sdk/bin/prospero-clang \
-                  /opt/ps5-payload-sdk/bin/prospero-clang.real
-          sudo mv /opt/ps5-payload-sdk/bin/prospero-clang++ \
-                  /opt/ps5-payload-sdk/bin/prospero-clang++.real
-          sudo ln -sf /tmp/shims/prospero-clang   /opt/ps5-payload-sdk/bin/prospero-clang
+          sudo mv /opt/ps5-payload-sdk/bin/prospero-clang /opt/ps5-payload-sdk/bin/prospero-clang.real
+          sudo mv /opt/ps5-payload-sdk/bin/prospero-clang++ /opt/ps5-payload-sdk/bin/prospero-clang++.real
+          sudo ln -sf /tmp/shims/prospero-clang /opt/ps5-payload-sdk/bin/prospero-clang
           sudo ln -sf /tmp/shims/prospero-clang++ /opt/ps5-payload-sdk/bin/prospero-clang++
 
-          # Cinto de seguranca: tambem aponta env vars pro wrapper
-          echo "CC=/tmp/shims/prospero-clang"       >> $GITHUB_ENV
-          echo "CXX=/tmp/shims/prospero-clang++"    >> $GITHUB_ENV
-          echo "AR=/opt/ps5-payload-sdk/bin/prospero-ar"     >> $GITHUB_ENV
-          echo "RANLIB=/opt/ps5-payload-sdk/bin/prospero-ranlib" >> $GITHUB_ENV
+      - name: Patch stream_avcap.c (OpenH264 v2.6.0 API + newline)
+        run: |
+          set -euo pipefail
+          F="stream/stream_avcap.c"
+          cp "$F" "$F.bak"
+          perl -i -0pe 's/\}#define AVCAP_ERR_BUSY/}\n\n#define AVCAP_ERR_BUSY/g' "$F"
+          perl -i -pe 's/tc->dec->Uninitialize\(\)/(*tc->dec)->Uninitialize(tc->dec)/g' "$F"
+          perl -i -pe 's/tc->enc->Uninitialize\(\)/(*tc->enc)->Uninitialize(tc->enc)/g' "$F"
+          perl -i -pe 's/tc->dec->Initialize\(&dp\)/(*tc->dec)->Initialize(tc->dec, &dp)/g' "$F"
+          perl -i -pe 's/tc->enc->GetDefaultParams\(&p\);/(*tc->enc)->GetDefaultParams(tc->enc, &p);/g' "$F"
+          perl -i -pe 's/tc->enc->InitializeExt\(&p\)/(*tc->enc)->InitializeExt(tc->enc, &p)/g' "$F"
+          perl -i -pe 's/tc->enc->EncodeFrame\(&pic, &info\)/(*tc->enc)->EncodeFrame(tc->enc, &pic, &info)/g' "$F"
+          perl -i -pe 's/tc->dec->DecodeFrameNoDelay\(/(*tc->dec)->DecodeFrameNoDelay(tc->dec, /g' "$F"
+          perl -i -0pe 's/^([ \t]*)p\.uiProfileIdc\s*=\s*PRO_BASELINE;\n/$1p.iSpatialLayerNum = 1;\n$1p.iTemporalLayerNum = 1;\n$1p.sSpatialLayers[0].uiProfileIdc = PRO_BASELINE;\n$1p.sSpatialLayers[0].iVideoWidth = w;\n$1p.sSpatialLayers[0].iVideoHeight = h;\n$1p.sSpatialLayers[0].fFrameRate = 30.0f;\n$1p.sSpatialLayers[0].iSpatialBitrate = 3500000;\n$1p.sSpatialLayers[0].iMaxSpatialBitrate = 3500000;\n/mg' "$F"
+          perl -i -0pe 's/^([ \t]*)p\.iEntropyCodingModeFlag\s*=\s*0;\n/$1p.sSpatialLayers[0].iEntropyCodingModeFlag = 0;\n/mg' "$F"
+          echo "=== Sanity check ==="
+          echo "double-deref decoder: $(grep -c '(\*tc->dec)->' "$F" || true) (esperado >=4)"
+          echo "double-deref encoder: $(grep -c '(\*tc->enc)->' "$F" || true) (esperado >=4)"
+          echo "spatial layer profile: $(grep -c 'sSpatialLayers\[0\].uiProfileIdc' "$F" || true) (esperado 1)"
+          echo "newline faltando: $(grep -c '}#define' "$F" || true) (esperado 0)"
 
       - name: Build ps5-discord-ng payload
         run: |
           set -euo pipefail
           export PATH="/opt/ps5-payload-sdk/bin:$PATH"
           source /opt/ps5-payload-sdk/toolchain/prospero.sh
-
-          # C_INCLUDE_PATH / LIBRARY_PATH tambem ajudam (redundante, mas inofensivo)
           export C_INCLUDE_PATH="$GITHUB_WORKSPACE/.deps/local/include/openh264:$GITHUB_WORKSPACE/.deps/local/include:$GITHUB_WORKSPACE/.deps/local/lib"
           export CPLUS_INCLUDE_PATH="$C_INCLUDE_PATH"
           export LIBRARY_PATH="$GITHUB_WORKSPACE/.deps/local/lib"
-
-          # Belt-and-suspenders: copia os headers para dentro de stream/
           cp "$GITHUB_WORKSPACE/.deps/local/include/openh264/"*.h stream/ 2>/dev/null || true
-
           echo "=== Executando src/build_payload.sh ==="
           chmod +x src/build_payload.sh
           bash src/build_payload.sh
-
           echo "=== ELFs gerados ==="
           find . -maxdepth 3 -name '*.elf' -exec ls -la {} \;
 
