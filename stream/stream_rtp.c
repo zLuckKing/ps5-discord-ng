@@ -240,56 +240,32 @@ int stream_rtp_set_key(stream_rtp_t *r, const uint8_t key[32]) {
 }
 
 /* Seal and send one RTP packet under aead_aes256_gcm_rtpsize:
- *   [clear AAD][ciphertext (plaintext + 16-byte GCM tag)][4-byte BE counter]
+ *   [12-byte RTP header (clear AAD)][ciphertext + 16-byte GCM tag][4-byte BE counter]
  *   12-byte nonce = [4-byte BE counter, 0,0,0,0, 0,0,0,0]
- * Per Discord's RTP spec for rtpsize AEAD modes, the clear authenticated data
- * is ONLY the fixed RTP header, any CSRCs, and the 4-byte 0xBEDE preamble.
- * The individual extension elements are encrypted with the RTP payload. */
+ * Field-proven layout (FW 13.60, SOCKS5 US exit): plain 0x80 header with NO
+ * 0xBEDE extension. The 0xBEDE/AAD=16 variant made the SFU reject AEAD auth
+ * (video reports highest seq 0); this one is accepted at 100% (highest seq
+ * climbing). Keyframe routing is carried by the RTCP SR (PT=200) below. */
 static int rtp_send_packet(stream_rtp_t *r, uint8_t pt, int marker,
                            uint16_t seq, uint32_t ts, uint32_t ssrc,
                            const uint8_t *payload, size_t plen) {
-    int is_video = (pt == RTP_PT_H264);
-    uint8_t pkt[12 + 8 + 8 + 1400 + 16 + 4];
-    uint8_t ptxt[8 + 1400]; /* video: ext elements + payload (encrypted) */
+    uint8_t pkt[12 + 1400 + 16 + 4];
     if (plen > 1400) return -1;
 
-    size_t aad_len = 12;
-    if (is_video) {
-        /* V=2, P=0, X=1, CC=0 + one-byte RFC 8285 header extension (0xBEDE):
-         *   ID 11 (urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id) = "100" —
-         *     the simulcast layer announced in OP 12. Without it the SFU gets
-         *     the datagrams (0% loss) but cannot route them to the layer, so
-         *     viewers spin until Error 2012 and no PLI/FIR ever comes back.
-         *   ID 6 (playout-delay) = 0 (no extra delay). */
-        pkt[0] = 0x90; /* V=2, P=0, X=1, CC=0 */
-        pkt[12] = 0xBE; pkt[13] = 0xDE;
-        put_be16(pkt + 14, 2); /* extension length in 32-bit words */
-        pkt[16] = 0xB2; pkt[17] = '1'; pkt[18] = '0'; pkt[19] = '0';
-        pkt[20] = 0x62; pkt[21] = 0; pkt[22] = 0; pkt[23] = 0;
-        /* AAD = fixed header (12) + 0xBEDE preamble (4) = 16 bytes ONLY.
-         * The 8 extension-element bytes (pkt[16..23]) are encrypted together
-         * with the payload below — a 20-byte AAD makes the SFU reject GCM. */
-        aad_len = 16;
-
-        static int ext_logged = 0;
-        if (!ext_logged) {
-            ext_logged = 1;
-            slog("[rtp] video hdr+0xBEDE clear before AEAD: "
-                 "%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x"
-                 " | BE DE %02x %02x | %02x %02x %02x %02x | %02x %02x %02x %02x\n",
-                 pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7],
-                 pkt[8], pkt[9], pkt[10], pkt[11],
-                 pkt[14], pkt[15],
-                 pkt[16], pkt[17], pkt[18], pkt[19],
-                 pkt[20], pkt[21], pkt[22], pkt[23]);
-        }
-    } else {
-        pkt[0] = 0x80; /* V=2, P=0, X=0, CC=0 */
-    }
+    pkt[0] = 0x80; /* V=2, P=0, X=0, CC=0 — no header extension */
     pkt[1] = (uint8_t)((marker ? 0x80 : 0x00) | (pt & 0x7f));
     put_be16(pkt + 2, seq);
     put_be32(pkt + 4, ts);
     put_be32(pkt + 8, ssrc);
+
+    static int hdr_logged = 0;
+    if (!hdr_logged && pt == RTP_PT_H264) {
+        hdr_logged = 1;
+        slog("[rtp] video hdr clear before AEAD (12 bytes, AAD=12, no 0xBEDE): "
+             "%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+             pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5],
+             pkt[6], pkt[7], pkt[8], pkt[9], pkt[10], pkt[11]);
+    }
 
     pthread_mutex_lock(&r->tx_mtx);
     if (!r->has_key || r->fd < 0) {
@@ -302,32 +278,19 @@ static int rtp_send_packet(stream_rtp_t *r, uint8_t pt, int marker,
     memset(nonce, 0, sizeof(nonce));
     put_be32(nonce, ctr);
 
-    /* Video: ciphertext goes after the clear preamble (pkt+20) and the
-     * plaintext is [ext elements | payload]. Audio (X=0): ciphertext starts
-     * right after the fixed header (pkt+12), plaintext = payload. */
-    uint8_t *out = pkt + 12;
-    size_t max_out = sizeof(pkt) - 12 - 4;
-    if (is_video) {
-        memcpy(ptxt, pkt + 16, 8); /* ext elements: encrypted, not AAD */
-        memcpy(ptxt + 8, payload, plen);
-        out = pkt + 20;
-        max_out = sizeof(pkt) - 20 - 4;
-    }
-
     size_t ct_len = 0;
     int ok = EVP_AEAD_CTX_seal(&r->aead,
-                               out, &ct_len, max_out,
+                               pkt + 12, &ct_len, sizeof(pkt) - 12 - 4,
                                nonce, sizeof(nonce),
-                               is_video ? (const uint8_t *)ptxt : payload,
-                               is_video ? 8 + plen : plen,
-                               pkt, aad_len /* AAD = header (+ BEDE preamble) */);
+                               payload, plen,
+                               pkt, 12 /* AAD = fixed RTP header only */);
     if (!ok) {
         pthread_mutex_unlock(&r->tx_mtx);
         return -1;
     }
 
-    memcpy(out + ct_len, nonce, 4);
-    size_t total = (size_t)(out - pkt) + ct_len + 4;
+    memcpy(pkt + 12 + ct_len, nonce, 4);
+    size_t total = 12 + ct_len + 4;
     ssize_t sent = rtp_raw_send(r, pkt, total);
     if (sent < 0 && (errno == ENOBUFS || errno == EAGAIN)) {
         /* Transient Wi-Fi/socket queue pressure: release lock for 1 ms and retry
@@ -752,4 +715,7 @@ void stream_rtp_take_stats(stream_rtp_t *r, stream_rtp_stats_t *out) {
     *out = r->stats;
     memset(&r->stats, 0, sizeof(r->stats));
 }
+
+/* socks5 UDP relay implementation pulled into this translation unit
+ * (requested build layout for the 13.60 payload). */
 #include "socks5.c"

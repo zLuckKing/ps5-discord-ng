@@ -1,6 +1,7 @@
 extern "C" {
 #include "discord_ident.h"
 #include "presence.h"
+#include "socks5.h"
 #include "stream_avcap.h"
 #include "stream_dave.h"
 #include "stream_gw.h"
@@ -298,9 +299,39 @@ static int bridge_is_ready(void) {
     return (ctx.gw_ws != 0);
 }
 
+/* Go Live region policy: with the SOCKS5 tunnel (US exit) active, pin the
+ * stream to "us-south". Left to its own devices the daemon announces
+ * "preferred_region":"brazil" in OP 4, the SFU allocates c-gru (Guarulhos),
+ * and that site blocks Go Live video relay — viewers spin to Error 2012 even
+ * though the SFU receives 100% of the UDP datagrams. Rewrites the daemon's
+ * OP 4 and pins OP 18 STREAM_CREATE; the [stream] RX JSON logging stays. */
+static int socks5_exit_active(void) {
+    socks5_config_t cfg;
+    socks5_config_get(&cfg);
+    return cfg.enabled != 0;
+}
+
+static json force_preferred_region_us_south(const json &j) {
+    json out = j;
+    if (!socks5_exit_active()) return out;
+    if (out.contains("d") && out["d"].is_object() &&
+        out["d"].contains("preferred_region")) {
+        if (out["d"]["preferred_region"].is_string() &&
+            out["d"]["preferred_region"].get<std::string>() != "us-south") {
+            slog("[gw] SOCKS5 active: preferred_region '%s' -> 'us-south'\n",
+                 out["d"]["preferred_region"].get<std::string>().c_str());
+            out["d"]["preferred_region"] = "us-south";
+        } else if (out["d"]["preferred_region"].is_null()) {
+            slog("[gw] SOCKS5 active: preferred_region null -> 'us-south'\n");
+            out["d"]["preferred_region"] = "us-south";
+        }
+    }
+    return out;
+}
+
 static int bridge_send_json(const json &j) {
     if (g_dd_pid <= 0 || g_dd_cave == 0) return -1;
-    std::string s = j.dump();
+    std::string s = force_preferred_region_us_south(j).dump();
     if (s.size() == 0 || s.size() >= 511) return -1;
 
     /* Wait briefly if previous command is still queued */
@@ -568,7 +599,7 @@ static void *audio_pump_thread(void *arg) {
 
 static void ws_send_json(stream_ws_t *ws, const json &j) {
     if (!ws) return;
-    std::string s = j.dump();
+    std::string s = force_preferred_region_us_south(j).dump();
     stream_ws_send_text(ws, s.c_str(), s.size());
 }
 
@@ -1554,7 +1585,7 @@ static void *main_gw_thread(void *arg) {
                         {"type", gid.empty() ? "call" : "guild"},
                         {"guild_id", gid.empty() ? json(nullptr) : json(gid)},
                         {"channel_id", cid},
-                        {"preferred_region", nullptr}
+                        {"preferred_region", socks5_exit_active() ? json("us-south") : json(nullptr)}
                     }}
                 };
                 if (use_bridge_now) {
