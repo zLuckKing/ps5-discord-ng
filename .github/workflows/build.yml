@@ -112,6 +112,7 @@ jobs:
           #!/bin/bash
           CMAKE_BIN="$CMAKE_BIN"
           TOOLCHAIN_FILE="$REAL_TC"
+          REAL_PREFIX_PATH="${REAL_PREFIX:-}"
           ARGS=()
           INSTALL_PREFIX=""
           for arg in "\$@"; do
@@ -123,6 +124,10 @@ jobs:
           EXTRA=("-DCMAKE_TOOLCHAIN_FILE=\$TOOLCHAIN_FILE")
           if [ -n "\$INSTALL_PREFIX" ]; then
             EXTRA+=("-DCMAKE_STAGING_PREFIX=\$INSTALL_PREFIX")
+          fi
+          if [ -n "\$REAL_PREFIX_PATH" ]; then
+            EXTRA+=("-DCMAKE_PREFIX_PATH=\$REAL_PREFIX_PATH")
+            EXTRA+=("-DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH")
           fi
           exec "\$CMAKE_BIN" "\${EXTRA[@]}" "\${ARGS[@]}"
           SCRIPT_EOF
@@ -151,19 +156,25 @@ jobs:
           export LLVM_CONFIG=/usr/bin/llvm-config-18
           export PATH="$PS5_PAYLOAD_SDK/bin:$PATH"
           source /opt/ps5-payload-sdk/toolchain/prospero.sh
-          export PKG_CONFIG_PATH="$HOME/dave-ps5-test/prefix/lib/pkgconfig:$HOME/dave-ps5-test/prefix/share/pkgconfig:${PKG_CONFIG_PATH:-}"
 
           SYSROOT_PREFIX="$PS5_PAYLOAD_SDK/target$HOME/dave-ps5-test/prefix"
-          REAL_PREFIX="$HOME/dave-ps5-test/prefix"
+          export REAL_PREFIX="$HOME/dave-ps5-test/prefix"
 
-          # CMake prepends CMAKE_SYSROOT to CMAKE_INSTALL_PREFIX.
-          # Prepare SYSROOT_PREFIX with the RUNNER as owner (chown, not chmod),
-          # because CMake's file(INSTALL) does a chmod on the target dir and
-          # chmod fails unless the runner owns it.
-          sudo mkdir -p "$SYSROOT_PREFIX/include" "$SYSROOT_PREFIX/lib" "$SYSROOT_PREFIX/share"
-          sudo chown -R "$(id -u):$(id -g)" "$SYSROOT_PREFIX"
-          sudo chmod -R u+rwX "$SYSROOT_PREFIX"
           mkdir -p "$REAL_PREFIX/include" "$REAL_PREFIX/lib" "$REAL_PREFIX/share"
+
+          # CMake prepends CMAKE_SYSROOT to CMAKE_INSTALL_PREFIX. Make
+          # SYSROOT_PREFIX a symlink to REAL_PREFIX so that "install" writes
+          # land directly in REAL_PREFIX. This also makes find_package()
+          # immediately see the installed config files (no post-build copy).
+          sudo mkdir -p "$(dirname "$SYSROOT_PREFIX")"
+          sudo chown "$(id -u):$(id -g)" "$(dirname "$SYSROOT_PREFIX")"
+          if [ -d "$SYSROOT_PREFIX" ] && [ ! -L "$SYSROOT_PREFIX" ]; then
+            sudo rm -rf "$SYSROOT_PREFIX"
+          fi
+          sudo ln -sfn "$REAL_PREFIX" "$SYSROOT_PREFIX"
+
+          export CMAKE_PREFIX_PATH="$REAL_PREFIX:$REAL_PREFIX/lib/cmake:$REAL_PREFIX/share/cmake${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+          export PKG_CONFIG_PATH="$REAL_PREFIX/lib/pkgconfig:$REAL_PREFIX/share/pkgconfig:${PKG_CONFIG_PATH:-}"
 
           echo "=== prefix layout ==="
           ls -la "$REAL_PREFIX"
@@ -174,15 +185,8 @@ jobs:
           command -v prospero-cmake
           bash probes/build_dave_test.sh
 
-          # Copy sysroot-prefix content to real-prefix if anything was installed there
-          if [ -n "$(sudo find "$SYSROOT_PREFIX" -type f 2>/dev/null | head -1)" ]; then
-            echo "=== copying from sysroot-prefix to real-prefix ==="
-            sudo cp -a "$SYSROOT_PREFIX/." "$REAL_PREFIX/"
-            sudo chmod -R a+rX "$REAL_PREFIX"
-          fi
-
           echo "=== installed files in prefix ==="
-          find "$REAL_PREFIX" -maxdepth 3 -type f 2>/dev/null | head -50 || true
+          find "$REAL_PREFIX" -maxdepth 4 -type f 2>/dev/null | head -60 || true
 
       - name: Build ps5-discord-ng payload
         run: |
