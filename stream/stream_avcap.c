@@ -38,6 +38,19 @@ typedef int (*fn_ra_is_exec_t)(int id, const char *state);
 #define RA_FID_SCREEN_SHARE  165u /* 0xa5: SCE_RESOURCE_ARBITRATOR_FEATURE_ID_SCREEN_SHARE */
 #define RA_FID_REMOTEPLAY_4K 182u /* 0xb6: Remote Play 4K tap (scaninType=3 for 1440p/4K) */
 
+/* H.264 profile override. In every libSceAvcap2 request block there is one
+ * unassigned u32 immediately BEFORE the codec field (nreq+0x18, q+0x20 and
+ * blk+0x020, consistently shifted 8 bytes between the 0x28/0x90/0x2e8
+ * layouts), left at 0 by the working probe code. 0 = firmware default, which
+ * emits Main profile (SPS profile_idc=77, constraints=0x40, level=40) on
+ * FW 13.60. Main uses CABAC and is rejected by Discord/Android WebRTC
+ * clients negotiating Constrained Baseline (profile_idc=66) — viewers get
+ * audio but no picture. We set 66 (Baseline; the encoder adds
+ * constraint_set1) in all three blocks and verify the returned SPS; if
+ * OpenVideo rejects the override we retry once with the legacy value so
+ * capture never regresses. UNCONFIRMED mapping — the SPS log is the verdict. */
+#define AVCAP_H264_PROFILE_IDC 66u
+
 static struct {
     int loaded;
     int is_1360;
@@ -177,7 +190,38 @@ struct stream_avcap {
 
 static inline void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static inline void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static inline uint32_t get32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static inline uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+/* Cache SPS/PPS from a 0x1a8 NonVcl answer and log the H.264 profile triple
+ * (profile_idc, constraint flags, level_idc) after the Annex-B start code.
+ * This log is the verdict on the profile override: Baseline + constraint_set1
+ * = Constrained Baseline, which Discord/Android WebRTC clients accept. */
+static void cache_sps_pps(stream_avcap_t *c, const uint8_t *nout, const char *tag) {
+    uint64_t sl = get64(nout + 0x10);
+    uint64_t pl = get64(nout + 0x98);
+    if (sl > 0 && sl <= sizeof(c->sps)) {
+        memcpy(c->sps, nout + 0x18, (size_t)sl);
+        c->sps_len = (size_t)sl;
+    }
+    if (pl > 0 && pl <= sizeof(c->pps)) {
+        memcpy(c->pps, nout + 0xa0, (size_t)pl);
+        c->pps_len = (size_t)pl;
+    }
+    slog("[avcap] %s SPS=%zu B PPS=%zu B\n", tag, c->sps_len, c->pps_len);
+    size_t i = 0;
+    while (i < c->sps_len && c->sps[i] == 0) i++;
+    if (i < c->sps_len && c->sps[i] == 1) i++;
+    if (i + 3 < c->sps_len && (c->sps[i] & 0x1f) == 7) {
+        slog("[avcap] H.264 profile=%u constraints=%#x level=%u\n",
+             c->sps[i + 1], c->sps[i + 2], c->sps[i + 3]);
+        if (c->sps[i + 1] == 66 && (c->sps[i + 2] & 0x40))
+            slog("[avcap] Constrained Baseline active — Discord WebRTC compatible\n");
+        else if (c->sps[i + 1] != 66)
+            slog("[avcap] WARNING: encoder did not take profile override (still idc=%u) — "
+                 "Constrained-Baseline viewers will reject this stream\n", c->sps[i + 1]);
+    }
+}
 
 int stream_avcap_global_init(void) {
     if (g_av.loaded) return 0;
@@ -300,6 +344,7 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         put32(blk + 0x014, 2); /* profile 2 = Remote Play */
         put32(blk + 0x018, res_code);
         put32(blk + 0x01c, fps_code);
+        put32(blk + 0x020, AVCAP_H264_PROFILE_IDC); /* H.264 profile_idc override */
         put32(blk + 0x024, 0); /* codec 0 = H.264 / AVC */
         put32(blk + 0x028, RA_FID_REMOTEPLAY_4K);
 
@@ -333,6 +378,14 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         put32(blk + 0x2c4 + delta, 110u);
 
         rc = g_av.OpenVideo(&c->vh, blk, 0);
+        if (rc < 0 && get32(blk + 0x020) == AVCAP_H264_PROFILE_IDC) {
+            /* FW rejected profile_idc=66 on this source: retry the legacy
+             * (Main) config so capture still works. */
+            slog("[avcap] OpenVideo(RP4K) rejected profile_idc=%u (%#x); retrying legacy\n",
+                 AVCAP_H264_PROFILE_IDC, rc);
+            put32(blk + 0x020, 0);
+            rc = g_av.OpenVideo(&c->vh, blk, 0);
+        }
         if (rc < 0) {
             slog("[avcap] OpenVideo(RP4K %ux%u@%u %u bps mode=%#x) failed: %#x\n",
                  cfg->width, cfg->height, fps_num, bitrate, vout_mode, rc);
@@ -343,23 +396,7 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         put32(nout + 0x00, sizeof(nout));
         rc = g_av.GetNonVclNalUnitStream(c->vh, nout);
         if (rc >= 0) {
-            uint64_t sl = get64(nout + 0x10);
-            uint64_t pl = get64(nout + 0x98);
-            if (sl > 0 && sl <= sizeof(c->sps)) {
-                memcpy(c->sps, nout + 0x18, (size_t)sl);
-                c->sps_len = (size_t)sl;
-            }
-            if (pl > 0 && pl <= sizeof(c->pps)) {
-                memcpy(c->pps, nout + 0xa0, (size_t)pl);
-                c->pps_len = (size_t)pl;
-            }
-            slog("[avcap] RP4K SPS=%zu B PPS=%zu B\n", c->sps_len, c->pps_len);
-            size_t i = 0;
-            while (i < c->sps_len && c->sps[i] == 0) i++;
-            if (i < c->sps_len && c->sps[i] == 1) i++;
-            if (i + 3 < c->sps_len && (c->sps[i] & 0x1f) == 7)
-                slog("[avcap] H.264 profile=%u constraints=%#x level=%u\n",
-                     c->sps[i + 1], c->sps[i + 2], c->sps[i + 3]);
+            cache_sps_pps(c, nout, "RP4K");
         } else {
             slog("[avcap] GetNonVclNalUnitStream(RP4K) failed: %#x\n", rc);
         }
@@ -382,30 +419,12 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         put32(nreq + 0x0c, 5); /* profile 5 = ShareScreen */
         put32(nreq + 0x10, res_code);
         put32(nreq + 0x14, fps_code);
+        put32(nreq + 0x18, AVCAP_H264_PROFILE_IDC); /* H.264 profile_idc override */
         put32(nreq + 0x1c, 0); /* codec 0 = H.264 */
         put32(nreq + 0x20, RA_FID_SCREEN_SHARE);
         rc = g_av.GetNonVclNalUnitStream2(nreq, nout);
         if (rc >= 0) {
-            uint64_t sl = get64(nout + 0x10);
-            uint64_t pl = get64(nout + 0x98);
-            if (sl > 0 && sl <= sizeof(c->sps)) {
-                memcpy(c->sps, nout + 0x18, (size_t)sl);
-                c->sps_len = (size_t)sl;
-            }
-            if (pl > 0 && pl <= sizeof(c->pps)) {
-                memcpy(c->pps, nout + 0xa0, (size_t)pl);
-                c->pps_len = (size_t)pl;
-            }
-            slog("[avcap] SPS=%zu B PPS=%zu B\n", c->sps_len, c->pps_len);
-            /* Skip the Annex B start code, then log profile_idc, constraint flags
-             * and level_idc: viewers whose decoder can't handle the profile get
-             * audio but no picture. */
-            size_t i = 0;
-            while (i < c->sps_len && c->sps[i] == 0) i++;
-            if (i < c->sps_len && c->sps[i] == 1) i++;
-            if (i + 3 < c->sps_len && (c->sps[i] & 0x1f) == 7)
-                slog("[avcap] H.264 profile=%u constraints=%#x level=%u\n",
-                     c->sps[i + 1], c->sps[i + 2], c->sps[i + 3]);
+            cache_sps_pps(c, nout, "ShareScreen");
         }
 
         /* Query & allocate encoder memory */
@@ -417,6 +436,7 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         put32(q + 0x14, 5);
         put32(q + 0x18, res_code);
         put32(q + 0x1c, fps_code);
+        put32(q + 0x20, AVCAP_H264_PROFILE_IDC); /* H.264 profile_idc override */
         put32(q + 0x24, 0);
         put32(q + 0x28, RA_FID_SCREEN_SHARE);
         put64(q + 0x30, 0x58);
@@ -453,6 +473,7 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         put32(blk + 0x014, 5);
         put32(blk + 0x018, res_code);
         put32(blk + 0x01c, fps_code);
+        put32(blk + 0x020, AVCAP_H264_PROFILE_IDC); /* H.264 profile_idc override */
         put32(blk + 0x024, 0);
         put32(blk + 0x028, RA_FID_SCREEN_SHARE);
 
@@ -490,6 +511,18 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         blk[0x2b4 + delta] = 1;
 
         rc = g_av.OpenVideo(&c->vh, blk, 0);
+        if (rc < 0 && get32(blk + 0x020) == AVCAP_H264_PROFILE_IDC) {
+            /* FW rejected profile_idc=66: re-fetch SPS/PPS with the legacy
+             * config and retry, so capture never regresses (falls back to
+             * Main profile, same as the previously working builds). */
+            slog("[avcap] OpenVideo rejected profile_idc=%u (%#x); retrying legacy\n",
+                 AVCAP_H264_PROFILE_IDC, rc);
+            put32(nreq + 0x18, 0);
+            if (g_av.GetNonVclNalUnitStream2(nreq, nout) >= 0)
+                cache_sps_pps(c, nout, "legacy");
+            put32(blk + 0x020, 0);
+            rc = g_av.OpenVideo(&c->vh, blk, 0);
+        }
         if (rc < 0) {
             slog("[avcap] OpenVideo(%ux%u@%u %u bps) failed: %#x\n",
                  cfg->width, cfg->height, fps_num, bitrate, rc);
