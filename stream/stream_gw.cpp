@@ -11,6 +11,7 @@ extern "C" {
 
 #include <nlohmann/json.hpp>
 #include <openssl/aead.h>
+#include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <ps5/mdbg.h>
 
@@ -428,6 +429,9 @@ static void *video_pump_thread(void *arg) {
                  (unsigned long long)((t_sum - sum_t) / 1000), rs.video_pkts,
                  rs.send_err, rs.last_errno, rs.rtcp_rx, rs.rtcp_decrypt_err,
                  rs.nack_rx, rs.rtx_tx, rs.rtx_miss, rs.rtx_throttled);
+            slog("[video] rtcp feedback: pli %u, fir %u, other psfb %u; video reports %u (highest seq %u, fraction lost %u/256); SR tx v=%u a=%u\n",
+                 rs.pli_rx, rs.fir_rx, rs.psfb_other, rs.rr_video, rs.rr_high_seq, rs.rr_frac_lost,
+                 rs.sr_video_tx, rs.sr_audio_tx);
             sum_t = t_sum;
             sum_audio0 = audio_pkts;
             sum_bytes = 0;
@@ -785,6 +789,23 @@ static void *stream_session_thread(void *arg) {
             json msg = json::parse((const char *)buf, (const char *)buf + len, nullptr, false);
             if (!msg.is_discarded() && msg.contains("op")) {
                 int vop = msg["op"].get<int>();
+                /* Full RX log of the stream Voice WebSocket (spec: every JSON
+                 * message, especially OP 15 MEDIA_SINK_WANTS — the viewer's
+                 * quality/keyframe requests arrive here). Log both the opcode
+                 * and the raw payload; secrets are masked by the log layer. */
+                const char *vop_name =
+                    vop == 15 ? "MEDIA_SINK_WANTS" :
+                    vop == 8  ? "HELLO" :
+                    vop == 2  ? "READY" :
+                    vop == 4  ? "SESSION_DESCRIPTION" :
+                    vop == 11 ? "CLIENTS_CONNECT" :
+                    vop == 13 ? "CLIENT_DISCONNECT" :
+                    vop == 20 ? "MEDIA_SINK_WANTS(legacy?)" :
+                    vop == 21 ? "DAVE_PREPARE_TRANSITION" :
+                    vop == 22 ? "DAVE_EXECUTE_TRANSITION" :
+                    vop == 24 ? "DAVE_PREPARE_EPOCH" : "?";
+                slog("[stream] RX JSON op=%d (%s): %.*s\n",
+                     vop, vop_name, (int)(len > 2048 ? 2048 : len), (const char *)buf);
                 if (msg.contains("seq") && msg["seq"].is_number_integer()) {
                     seq_ack = msg["seq"].get<int64_t>();
                 }
@@ -820,11 +841,27 @@ static void *stream_session_thread(void *arg) {
                         break;
                     }
 
-                    /* OP 1 SELECT_PROTOCOL */
+                    /* OP 1 SELECT_PROTOCOL. Per Discord's media spec the payload
+                     * carries the rtc_connection_id (UUIDv4, one per stream
+                     * connection) and the client experiments, including
+                     * fixed_keyframe_interval. */
+                    char rcid[37];
+                    {
+                        uint8_t ru[16];
+                        RAND_bytes(ru, sizeof(ru));
+                        ru[6] = (uint8_t)((ru[6] & 0x0f) | 0x40); /* UUID v4 */
+                        ru[8] = (uint8_t)((ru[8] & 0x3f) | 0x80); /* variant */
+                        snprintf(rcid, sizeof(rcid),
+                                 "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                                 ru[0], ru[1], ru[2], ru[3], ru[4], ru[5], ru[6], ru[7],
+                                 ru[8], ru[9], ru[10], ru[11], ru[12], ru[13], ru[14], ru[15]);
+                    }
                     json sp = {
                         {"op", 1},
                         {"d", {
                             {"protocol", "udp"},
+                            {"rtc_connection_id", rcid},
+                            {"experiments", json::array({"fixed_keyframe_interval"})},
                             {"data", {
                                 {"address", my_ip},
                                 {"port", my_port},
@@ -1928,6 +1965,15 @@ extern "C" void stream_gw_set_voice_clips(int on) {
 
 extern "C" int stream_gw_get_voice_clips(void) {
     return g_voice_clips.load();
+}
+
+extern "C" int stream_gw_force_keyframe(void) {
+    pthread_mutex_lock(&g_mtx);
+    int live = (g_st.state == STREAM_STATE_LIVE);
+    pthread_mutex_unlock(&g_mtx);
+    if (!live) return -1;
+    g_stream_force_kf.store(1);
+    return 0;
 }
 
 extern "C" void stream_gw_request_stop(void) {

@@ -17,6 +17,8 @@ typedef struct {
     uint32_t rtx_tx;
     uint32_t rtx_miss;
     uint32_t rtx_throttled;
+    uint32_t pli_rx, fir_rx, psfb_other, rr_video, rr_high_seq, rr_frac_lost;
+    uint32_t sr_video_tx, sr_audio_tx;
 } stream_rtp_stats_t;
 
 /* Create UDP socket connected to Discord SFU ip:port.

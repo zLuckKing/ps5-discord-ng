@@ -1,5 +1,6 @@
 #include "stream_rtp.h"
 #include "stream_log.h"
+#include "socks5.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -52,6 +53,10 @@ typedef struct {
 
 struct stream_rtp {
     int fd;
+    int via_socks;
+    socks5_udp_t socks;
+    char peer_ip[64];
+    uint16_t peer_port;
     struct sockaddr_in peer;
     uint32_t video_ssrc;
     uint32_t audio_ssrc;
@@ -74,6 +79,14 @@ struct stream_rtp {
     uint32_t rtx_win_sent;
     stream_rtp_stats_t stats;
     rtx_entry_t rtx_ring[RTX_RING_SIZE];
+
+    /* RTCP Sender Report state. sr_*_pkts/_octets are cumulative since the
+     * stream start (video thread + audio thread; benign benign data races on
+     * the counters, worst case one SR undercounts by one packet).
+     * sr_*_last_ms guards the send timer (video thread only). */
+    uint64_t sr_v_pkts, sr_v_octets, sr_a_pkts, sr_a_octets;
+    uint32_t sr_v_last_ts, sr_a_last_ts;
+    int64_t  sr_v_last_ms, sr_a_last_ms;
 };
 
 static int64_t mono_us(void) {
@@ -98,6 +111,15 @@ static inline void put_be32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)(v & 0xff);
 }
 
+static ssize_t rtp_raw_send(stream_rtp_t *r, const void *buf, size_t len) {
+    if (r->via_socks) return socks5_udp_send(&r->socks, r->fd, buf, len, r->peer_ip, r->peer_port);
+    return send(r->fd, buf, len, 0);
+}
+static ssize_t rtp_raw_recv(stream_rtp_t *r, void *buf, size_t cap, int flags) {
+    if (r->via_socks) return socks5_udp_recv(&r->socks, r->fd, buf, cap, flags);
+    return recv(r->fd, buf, cap, flags);
+}
+
 stream_rtp_t *stream_rtp_open(const char *ip, uint16_t port,
                               uint32_t video_ssrc, uint32_t audio_ssrc,
                               uint32_t rtx_ssrc) {
@@ -110,6 +132,7 @@ stream_rtp_t *stream_rtp_open(const char *ip, uint16_t port,
     stream_rtp_t *r = calloc(1, sizeof(*r));
     if (!r) { close(fd); return NULL; }
     r->fd = fd;
+    r->socks.control_fd = -1;
     r->video_ssrc = video_ssrc;
     r->audio_ssrc = audio_ssrc;
     r->rtx_ssrc = rtx_ssrc;
@@ -122,11 +145,25 @@ stream_rtp_t *stream_rtp_open(const char *ip, uint16_t port,
         return NULL;
     }
 
-    if (connect(fd, (struct sockaddr *)&r->peer, sizeof(r->peer)) != 0) {
+    snprintf(r->peer_ip, sizeof(r->peer_ip), "%s", ip);
+    r->peer_port = port;
+    socks5_config_t pcfg;
+    socks5_config_get(&pcfg);
+    if (pcfg.enabled) {
+        if (socks5_udp_associate(&r->socks) == 0) {
+            r->via_socks = 1;
+            slog("[rtp] SOCKS5 UDP ASSOCIATE relay %s:%u -> %s:%u\n",
+                 inet_ntoa(r->socks.relay.sin_addr), ntohs(r->socks.relay.sin_port), ip, (unsigned)port);
+        } else if (!pcfg.fallback_direct) {
+            slog("[rtp] SOCKS5 UDP ASSOCIATE failed; direct fallback disabled\n");
+            close(fd); free(r); return NULL;
+        } else {
+            slog("[rtp] SOCKS5 UDP ASSOCIATE failed; falling back to direct\n");
+        }
+    }
+    if (!r->via_socks && connect(fd, (struct sockaddr *)&r->peer, sizeof(r->peer)) != 0) {
         slog("[rtp] UDP connect(%s:%u) failed: errno=%d\n", ip, (unsigned)port, errno);
-        close(fd);
-        free(r);
-        return NULL;
+        close(fd); socks5_udp_close(&r->socks); free(r); return NULL;
     }
 
     pthread_mutex_init(&r->tx_mtx, NULL);
@@ -145,6 +182,7 @@ void stream_rtp_close(stream_rtp_t *r) {
     }
     if (r->fd >= 0) close(r->fd);
     r->fd = -1;
+    socks5_udp_close(&r->socks);
     pthread_mutex_unlock(&r->tx_mtx);
     pthread_mutex_destroy(&r->tx_mtx);
     free(r);
@@ -160,7 +198,7 @@ int stream_rtp_ip_discovery(stream_rtp_t *r, uint32_t ssrc,
     put_be32(req + 4, ssrc);
 
     for (int attempt = 0; attempt < 3; attempt++) {
-        if (send(r->fd, req, sizeof(req), 0) != (ssize_t)sizeof(req)) {
+        if (rtp_raw_send(r, req, sizeof(req)) != (ssize_t)sizeof(req)) {
             slog("[rtp] IP discovery send failed: errno=%d\n", errno);
             return -1;
         }
@@ -169,7 +207,7 @@ int stream_rtp_ip_discovery(stream_rtp_t *r, uint32_t ssrc,
         if (pr <= 0) continue;
 
         uint8_t resp[128];
-        ssize_t n = recv(r->fd, resp, sizeof(resp), 0);
+        ssize_t n = rtp_raw_recv(r, resp, sizeof(resp), 0);
         if (n >= 74 && resp[0] == 0 && resp[1] == 2) {
             memcpy(out_ip, resp + 8, 63);
             out_ip[63] = '\0';
@@ -202,16 +240,52 @@ int stream_rtp_set_key(stream_rtp_t *r, const uint8_t key[32]) {
 }
 
 /* Seal and send one RTP packet under aead_aes256_gcm_rtpsize:
- *   [12-byte RTP header (AAD)][ciphertext + 16-byte GCM tag][4-byte BE counter]
+ *   [clear AAD][ciphertext (plaintext + 16-byte GCM tag)][4-byte BE counter]
  *   12-byte nonce = [4-byte BE counter, 0,0,0,0, 0,0,0,0]
- */
+ * Per Discord's RTP spec for rtpsize AEAD modes, the clear authenticated data
+ * is ONLY the fixed RTP header, any CSRCs, and the 4-byte 0xBEDE preamble.
+ * The individual extension elements are encrypted with the RTP payload. */
 static int rtp_send_packet(stream_rtp_t *r, uint8_t pt, int marker,
                            uint16_t seq, uint32_t ts, uint32_t ssrc,
                            const uint8_t *payload, size_t plen) {
-    uint8_t pkt[12 + 1400 + 16 + 4];
+    int is_video = (pt == RTP_PT_H264);
+    uint8_t pkt[12 + 8 + 8 + 1400 + 16 + 4];
+    uint8_t ptxt[8 + 1400]; /* video: ext elements + payload (encrypted) */
     if (plen > 1400) return -1;
 
-    pkt[0] = 0x80; /* V=2, P=0, X=0, CC=0 */
+    size_t aad_len = 12;
+    if (is_video) {
+        /* V=2, P=0, X=1, CC=0 + one-byte RFC 8285 header extension (0xBEDE):
+         *   ID 11 (urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id) = "100" —
+         *     the simulcast layer announced in OP 12. Without it the SFU gets
+         *     the datagrams (0% loss) but cannot route them to the layer, so
+         *     viewers spin until Error 2012 and no PLI/FIR ever comes back.
+         *   ID 6 (playout-delay) = 0 (no extra delay). */
+        pkt[0] = 0x90; /* V=2, P=0, X=1, CC=0 */
+        pkt[12] = 0xBE; pkt[13] = 0xDE;
+        put_be16(pkt + 14, 2); /* extension length in 32-bit words */
+        pkt[16] = 0xB2; pkt[17] = '1'; pkt[18] = '0'; pkt[19] = '0';
+        pkt[20] = 0x62; pkt[21] = 0; pkt[22] = 0; pkt[23] = 0;
+        /* AAD = fixed header (12) + 0xBEDE preamble (4) = 16 bytes ONLY.
+         * The 8 extension-element bytes (pkt[16..23]) are encrypted together
+         * with the payload below — a 20-byte AAD makes the SFU reject GCM. */
+        aad_len = 16;
+
+        static int ext_logged = 0;
+        if (!ext_logged) {
+            ext_logged = 1;
+            slog("[rtp] video hdr+0xBEDE clear before AEAD: "
+                 "%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x"
+                 " | BE DE %02x %02x | %02x %02x %02x %02x | %02x %02x %02x %02x\n",
+                 pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7],
+                 pkt[8], pkt[9], pkt[10], pkt[11],
+                 pkt[14], pkt[15],
+                 pkt[16], pkt[17], pkt[18], pkt[19],
+                 pkt[20], pkt[21], pkt[22], pkt[23]);
+        }
+    } else {
+        pkt[0] = 0x80; /* V=2, P=0, X=0, CC=0 */
+    }
     pkt[1] = (uint8_t)((marker ? 0x80 : 0x00) | (pt & 0x7f));
     put_be16(pkt + 2, seq);
     put_be32(pkt + 4, ts);
@@ -228,27 +302,40 @@ static int rtp_send_packet(stream_rtp_t *r, uint8_t pt, int marker,
     memset(nonce, 0, sizeof(nonce));
     put_be32(nonce, ctr);
 
+    /* Video: ciphertext goes after the clear preamble (pkt+20) and the
+     * plaintext is [ext elements | payload]. Audio (X=0): ciphertext starts
+     * right after the fixed header (pkt+12), plaintext = payload. */
+    uint8_t *out = pkt + 12;
+    size_t max_out = sizeof(pkt) - 12 - 4;
+    if (is_video) {
+        memcpy(ptxt, pkt + 16, 8); /* ext elements: encrypted, not AAD */
+        memcpy(ptxt + 8, payload, plen);
+        out = pkt + 20;
+        max_out = sizeof(pkt) - 20 - 4;
+    }
+
     size_t ct_len = 0;
     int ok = EVP_AEAD_CTX_seal(&r->aead,
-                               pkt + 12, &ct_len, sizeof(pkt) - 12 - 4,
+                               out, &ct_len, max_out,
                                nonce, sizeof(nonce),
-                               payload, plen,
-                               pkt, 12 /* AAD = RTP header */);
+                               is_video ? (const uint8_t *)ptxt : payload,
+                               is_video ? 8 + plen : plen,
+                               pkt, aad_len /* AAD = header (+ BEDE preamble) */);
     if (!ok) {
         pthread_mutex_unlock(&r->tx_mtx);
         return -1;
     }
 
-    memcpy(pkt + 12 + ct_len, nonce, 4);
-    size_t total = 12 + ct_len + 4;
-    ssize_t sent = send(r->fd, pkt, total, 0);
+    memcpy(out + ct_len, nonce, 4);
+    size_t total = (size_t)(out - pkt) + ct_len + 4;
+    ssize_t sent = rtp_raw_send(r, pkt, total);
     if (sent < 0 && (errno == ENOBUFS || errno == EAGAIN)) {
         /* Transient Wi-Fi/socket queue pressure: release lock for 1 ms and retry
          * the exact same already-sealed datagram once. */
         pthread_mutex_unlock(&r->tx_mtx);
         usleep(1000);
         pthread_mutex_lock(&r->tx_mtx);
-        sent = (r->fd >= 0) ? send(r->fd, pkt, total, 0) : -1;
+        sent = (r->fd >= 0) ? rtp_raw_send(r, pkt, total) : -1;
     }
     pthread_mutex_unlock(&r->tx_mtx);
     return (sent == (ssize_t)total) ? 0 : -1;
@@ -303,6 +390,11 @@ static int send_video_pkt(stream_rtp_t *r, int marker, uint32_t ts,
     rtx_advance_window(r, mono_us() / 1000LL);
     r->rtx_win_video++;
     r->stats.video_pkts++;
+
+    /* Sender Report bookkeeping for this SSRC. */
+    r->sr_v_pkts++;
+    r->sr_v_octets += plen;
+    r->sr_v_last_ts = ts;
 
     pace_video_bytes(r, plen);
     if (rtp_send_packet(r, RTP_PT_H264, marker, seq, ts, r->video_ssrc, payload, plen) != 0) {
@@ -433,6 +525,9 @@ int stream_rtp_send_h264(stream_rtp_t *r, const uint8_t *annexb, size_t len, uin
 int stream_rtp_send_opus(stream_rtp_t *r, const uint8_t *opus, size_t len, uint32_t rtp_ts) {
     if (!r || !opus || len == 0) return -1;
     uint16_t seq = r->audio_seq++;
+    r->sr_a_pkts++;
+    r->sr_a_octets += len;
+    r->sr_a_last_ts = rtp_ts;
     return rtp_send_packet(r, RTP_PT_OPUS, 0, seq, rtp_ts, r->audio_ssrc, opus, len);
 }
 
@@ -490,8 +585,18 @@ static void rtcp_handle_compound(stream_rtp_t *r, const uint8_t *p, size_t len,
                         nacks[(*n_nacks)++] = (uint16_t)(pid + b + 1u);
                 }
             }
-        } else if (pt == 206 && (fmt == 1 || fmt == 4)) {
-            *need_kf = 1;
+        } else if (pt == 206) {
+            if (fmt == 1) { r->stats.pli_rx++; *need_kf = 1; }
+            else if (fmt == 4) { r->stats.fir_rx++; *need_kf = 1; }
+            else r->stats.psfb_other++;
+        } else if (pt == 200 || pt == 201) {
+            size_t off = (pt == 200) ? 28 : 8;
+            for (unsigned b = 0; b < fmt && off + 24 <= body_end; b++, off += 24) {
+                if (get_be32(p + off) != r->video_ssrc) continue;
+                r->stats.rr_video++;
+                r->stats.rr_frac_lost = p[off + 4];
+                r->stats.rr_high_seq = get_be32(p + off + 8);
+            }
         }
 
         p += pkt_len;
@@ -539,14 +644,89 @@ static void rtx_send_nacks(stream_rtp_t *r, const uint16_t *nacks, size_t count)
     }
 }
 
+/* Seal and send one RTCP packet under aead_aes256_gcm_rtpsize:
+ * [8-byte RTCP header (clear, AAD)][ciphertext + 16-byte GCM tag][4-byte BE nonce]. */
+static int rtcp_send_encrypted(stream_rtp_t *r, const uint8_t *plain, size_t plen) {
+    uint8_t pkt[8 + 1400 + 16 + 4];
+    if (plen > 1400) return -1;
+
+    pthread_mutex_lock(&r->tx_mtx);
+    if (!r->has_key || r->fd < 0) {
+        pthread_mutex_unlock(&r->tx_mtx);
+        return -1;
+    }
+    uint32_t ctr = ++r->nonce_counter;
+    uint8_t nonce[12];
+    memset(nonce, 0, sizeof(nonce));
+    put_be32(nonce, ctr);
+
+    size_t ct_len = 0;
+    int ok = EVP_AEAD_CTX_seal(&r->aead, pkt + 8, &ct_len, sizeof(pkt) - 8 - 4,
+                               nonce, sizeof(nonce),
+                               plain + 8, plen - 8,
+                               pkt, 8 /* AAD = clear RTCP header */);
+    if (ok) {
+        memcpy(pkt + 8 + ct_len, nonce, 4);
+        ssize_t sent = rtp_raw_send(r, pkt, 8 + ct_len + 4);
+        ok = (sent == (ssize_t)(8 + ct_len + 4));
+    }
+    pthread_mutex_unlock(&r->tx_mtx);
+    return ok ? 0 : -1;
+}
+
+/* Build an RFC 3550 Sender Report (PT=200, no report blocks) for one SSRC.
+ * Discord's media spec asks for one roughly every 5 s per media SSRC; SFUs
+ * built on mediasoup do not open the video Producer for remote Consumers
+ * until an SR binds the NTP clock to the RTP timestamps, which is exactly
+ * what left viewers spinning (Error 2012) at 0% packet loss. */
+static int rtcp_send_sr(stream_rtp_t *r, uint32_t ssrc,
+                        uint64_t pkts, uint64_t octets, uint32_t last_rtp_ts) {
+    uint8_t sr[28];
+    sr[0] = 0x80; sr[1] = 200; /* V=2, P=0, RC=0 */
+    put_be16(sr + 2, 6);       /* 28 bytes = (6+1) 32-bit words */
+    put_be32(sr + 4, ssrc);
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t ntp_sec  = (uint64_t)ts.tv_sec + 2208988800ULL; /* 1900 epoch */
+    uint64_t ntp_frac = ((uint64_t)ts.tv_nsec << 32) / 1000000000ULL;
+    put_be32(sr + 8,  (uint32_t)ntp_sec);
+    put_be32(sr + 12, (uint32_t)ntp_frac);
+    put_be32(sr + 16, last_rtp_ts);
+    put_be32(sr + 20, (uint32_t)pkts);
+    put_be32(sr + 24, (uint32_t)octets);
+
+    return rtcp_send_encrypted(r, sr, sizeof(sr));
+}
+
+/* Video thread only (called from stream_rtp_poll_rtcp): send RTCP Sender
+ * Reports every second for both media SSRCs (well inside Discord's ~5 s
+ * requirement, and the first one goes out as soon as the key is installed). */
+static void rtcp_maybe_send_reports(stream_rtp_t *r) {
+    int64_t now = mono_us() / 1000LL;
+    if (r->sr_v_last_ms == 0 || now - r->sr_v_last_ms >= 1000) {
+        if (rtcp_send_sr(r, r->video_ssrc, r->sr_v_pkts, r->sr_v_octets, r->sr_v_last_ts) == 0) {
+            r->sr_v_last_ms = now;
+            r->stats.sr_video_tx++;
+        }
+    }
+    if (r->sr_a_last_ms == 0 || now - r->sr_a_last_ms >= 1000) {
+        if (rtcp_send_sr(r, r->audio_ssrc, r->sr_a_pkts, r->sr_a_octets, r->sr_a_last_ts) == 0) {
+            r->sr_a_last_ms = now;
+            r->stats.sr_audio_tx++;
+        }
+    }
+}
+
 int stream_rtp_poll_rtcp(stream_rtp_t *r) {
     if (!r || r->fd < 0) return 0;
+    rtcp_maybe_send_reports(r);
     int need_keyframe = 0;
     uint8_t raw[1500], plain[1500];
     uint16_t nacks[RTCP_NACK_BATCH_MAX];
 
     for (int i = 0; i < 64; i++) {
-        ssize_t n = recv(r->fd, raw, sizeof(raw), MSG_DONTWAIT);
+        ssize_t n = rtp_raw_recv(r, raw, sizeof(raw), MSG_DONTWAIT);
         if (n <= 0) break;
         if (n < 8 || raw[1] < 200 || raw[1] > 206) continue;
         r->stats.rtcp_rx++;
