@@ -29,7 +29,7 @@ jobs:
           echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> $GITHUB_ENV
           test -f /opt/ps5-payload-sdk/toolchain/prospero.sh
 
-      - name: Build h264bsd (decoder H.264 Main/CABAC -> YUV420p)
+      - name: Build h264bsd (manual compile, sem Makefile)
         run: |
           set -euo pipefail
           H264BSD_DIR=.deps/h264bsd
@@ -39,10 +39,20 @@ jobs:
           export CC=prospero-clang
           export AR=prospero-ar
           export RANLIB=prospero-ranlib
-          make -C src -j$(nproc) libh264bsd.a CC="$CC" AR="$AR" RANLIB="$RANLIB"
+
+          OBJDIR=build_ps5
+          mkdir -p "$OBJDIR"
+          for f in src/*.c; do
+            obj="$OBJDIR/$(basename "${f%.c}").o"
+            "$CC" -c "$f" -I src -o "$obj" -O2 -fPIC
+          done
+
+          "$AR" rcs "$OBJDIR/libh264bsd.a" "$OBJDIR"/*.o
+          "$RANLIB" "$OBJDIR/libh264bsd.a"
+
           mkdir -p "$GITHUB_WORKSPACE/.deps/local/lib"
-          cp src/libh264bsd.a "$GITHUB_WORKSPACE/.deps/local/lib/"
-          cp -r src/*.h "$GITHUB_WORKSPACE/.deps/local/lib/" 2>/dev/null || true
+          cp "$OBJDIR/libh264bsd.a" "$GITHUB_WORKSPACE/.deps/local/lib/"
+          cp src/*.h "$GITHUB_WORKSPACE/.deps/local/lib/" 2>/dev/null || true
 
       - name: Build OpenH264 (encoder Constrained Baseline / CAVLC)
         run: |
