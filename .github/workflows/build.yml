@@ -86,7 +86,11 @@ jobs:
           set -euo pipefail
           F="stream/stream_avcap.c"
           cp "$F" "$F.bak"
+
+          # 1) newline faltando
           perl -i -0pe 's/\}#define AVCAP_ERR_BUSY/}\n\n#define AVCAP_ERR_BUSY/g' "$F"
+
+          # 2) vtable + self para todos os métodos
           perl -i -pe 's/tc->dec->Uninitialize\(\)/(*tc->dec)->Uninitialize(tc->dec)/g' "$F"
           perl -i -pe 's/tc->enc->Uninitialize\(\)/(*tc->enc)->Uninitialize(tc->enc)/g' "$F"
           perl -i -pe 's/tc->dec->Initialize\(&dp\)/(*tc->dec)->Initialize(tc->dec, &dp)/g' "$F"
@@ -94,12 +98,22 @@ jobs:
           perl -i -pe 's/tc->enc->InitializeExt\(&p\)/(*tc->enc)->InitializeExt(tc->enc, &p)/g' "$F"
           perl -i -pe 's/tc->enc->EncodeFrame\(&pic, &info\)/(*tc->enc)->EncodeFrame(tc->enc, &pic, &info)/g' "$F"
           perl -i -pe 's/tc->dec->DecodeFrameNoDelay\(/(*tc->dec)->DecodeFrameNoDelay(tc->dec, /g' "$F"
+
+          # 3) uiProfileIdc + spatial layer config (CORRETO: profile no layer,
+          #    iEntropyCodingModeFlag no topo do SEncParamExt)
           perl -i -0pe 's/^([ \t]*)p\.uiProfileIdc\s*=\s*PRO_BASELINE;\n/$1p.iSpatialLayerNum = 1;\n$1p.iTemporalLayerNum = 1;\n$1p.sSpatialLayers[0].uiProfileIdc = PRO_BASELINE;\n$1p.sSpatialLayers[0].iVideoWidth = w;\n$1p.sSpatialLayers[0].iVideoHeight = h;\n$1p.sSpatialLayers[0].fFrameRate = 30.0f;\n$1p.sSpatialLayers[0].iSpatialBitrate = 3500000;\n$1p.sSpatialLayers[0].iMaxSpatialBitrate = 3500000;\n/mg' "$F"
-          perl -i -0pe 's/^([ \t]*)p\.iEntropyCodingModeFlag\s*=\s*0;\n/$1p.sSpatialLayers[0].iEntropyCodingModeFlag = 0;\n/mg' "$F"
+
+          # 4) CORREÇÃO DESTA ITERAÇÃO: iEntropyCodingModeFlag fica no TOPO
+          #    de SEncParamExt, não em SSpatialLayerConfig. Se o patch antigo
+          #    tiver movido para sSpatialLayers[0], reverte.
+          perl -i -0pe 's/^([ \t]*)p\.sSpatialLayers\[0\]\.iEntropyCodingModeFlag\s*=\s*0;\n/$1p.iEntropyCodingModeFlag = 0;\n/mg' "$F"
+
           echo "=== Sanity check ==="
           echo "double-deref decoder: $(grep -c '(\*tc->dec)->' "$F" || true) (esperado >=4)"
           echo "double-deref encoder: $(grep -c '(\*tc->enc)->' "$F" || true) (esperado >=4)"
           echo "spatial layer profile: $(grep -c 'sSpatialLayers\[0\].uiProfileIdc' "$F" || true) (esperado 1)"
+          echo "entropy top-level: $(grep -c 'p\.iEntropyCodingModeFlag' "$F" || true) (esperado 1)"
+          echo "entropy errado no layer: $(grep -c 'sSpatialLayers\[0\]\.iEntropyCodingModeFlag' "$F" || true) (esperado 0)"
           echo "newline faltando: $(grep -c '}#define' "$F" || true) (esperado 0)"
 
       - name: Build ps5-discord-ng payload
