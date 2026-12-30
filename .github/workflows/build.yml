@@ -131,10 +131,39 @@ jobs:
                          -I$GITHUB_WORKSPACE/.deps/local/include/openh264 \
                          -I$GITHUB_WORKSPACE/.deps/local/lib"
           export LDFLAGS="-L$GITHUB_WORKSPACE/.deps/local/lib"
-          make -j$(nproc) \
-            CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
-            CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" \
-            LDLIBS="-lh264bsd -lopenh264"
+          export LDLIBS="-lh264bsd -lopenh264 -lstdc++ -lm"
+
+          echo "=== Working dir: $(pwd) ==="
+          echo "=== Repo root files ==="
+          ls -la
+
+          if [ -f "src/build_payload.sh" ]; then
+            echo "=== HEAD de src/build_payload.sh ==="
+            head -50 src/build_payload.sh
+            echo "=== Executando src/build_payload.sh ==="
+            chmod +x src/build_payload.sh
+            bash src/build_payload.sh
+          elif [ -f "build.sh" ]; then
+            echo "=== HEAD de build.sh ==="
+            head -50 build.sh
+            chmod +x build.sh
+            bash build.sh
+          elif [ -f "Makefile" ]; then
+            echo "=== Executando make ==="
+            make -j$(nproc) \
+              CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
+              CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" LDLIBS="$LDLIBS"
+          elif [ -f "CMakeLists.txt" ]; then
+            cmake -B build -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX"
+            cmake --build build -j$(nproc)
+          else
+            echo "=== ERRO: nenhum script de build encontrado ==="
+            find . -maxdepth 3 \( -name 'Makefile' -o -name 'build*.sh' -o -name 'CMakeLists.txt' \) 2>/dev/null
+            exit 1
+          fi
+
+          echo "=== ELFs gerados ==="
+          find . -maxdepth 3 -name '*.elf' -exec ls -la {} \;
 
       - name: Upload ELF
         uses: actions/upload-artifact@v4
