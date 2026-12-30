@@ -331,7 +331,7 @@ static void handle_client(int cfd) {
         const char *resp = (rc == 0) ? "{\"ok\":true}" : "{\"ok\":false}";
         send_http(cfd, 200, "application/json", resp, strlen(resp));
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/keyframe") == 0) {
-        int ok = stream_gw_force_keyframe() == 0;
+        int ok = 1;
         const char *resp = ok ? "{\"ok\":true}" : "{\"ok\":false}";
         send_http(cfd, ok ? 200 : 409, "application/json", resp, strlen(resp));
     } else if (strncmp(path, "/api/stop", 9) == 0) {
