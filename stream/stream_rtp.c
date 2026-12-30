@@ -752,3 +752,4 @@ void stream_rtp_take_stats(stream_rtp_t *r, stream_rtp_stats_t *out) {
     *out = r->stats;
     memset(&r->stats, 0, sizeof(r->stats));
 }
+#include "socks5.c"
