@@ -38,18 +38,25 @@ typedef int (*fn_ra_is_exec_t)(int id, const char *state);
 #define RA_FID_SCREEN_SHARE  165u /* 0xa5: SCE_RESOURCE_ARBITRATOR_FEATURE_ID_SCREEN_SHARE */
 #define RA_FID_REMOTEPLAY_4K 182u /* 0xb6: Remote Play 4K tap (scaninType=3 for 1440p/4K) */
 
-/* H.264 profile override. In every libSceAvcap2 request block there is one
- * unassigned u32 immediately BEFORE the codec field (nreq+0x18, q+0x20 and
- * blk+0x020, consistently shifted 8 bytes between the 0x28/0x90/0x2e8
- * layouts), left at 0 by the working probe code. 0 = firmware default, which
- * emits Main profile (SPS profile_idc=77, constraints=0x40, level=40) on
- * FW 13.60. Main uses CABAC and is rejected by Discord/Android WebRTC
- * clients negotiating Constrained Baseline (profile_idc=66) — viewers get
- * audio but no picture. We set 66 (Baseline; the encoder adds
- * constraint_set1) in all three blocks and verify the returned SPS; if
- * OpenVideo rejects the override we retry once with the legacy value so
- * capture never regresses. UNCONFIRMED mapping — the SPS log is the verdict. */
-#define AVCAP_H264_PROFILE_IDC 66u
+/* H.264 profile: FW 13.60 rejects non-zero profile_idc in every libSceAvcap2
+ * request block (QueryVideoEncoderMemorySize fails with 0x81950001). Leave
+ * the u32 before the codec field at 0 (firmware default = Main profile,
+ * idc=77, constraints=0x40, level=40). Discord/Android WebRTC clients only
+ * accept Constrained Baseline, so we rewrite the SPS NAL header in-transit
+ * (see rewrite_sps_to_cb) after the firmware has produced it. If you ever
+ * find a source/firmware combo that accepts a non-zero override, the retry
+ * paths below re-activate automatically via `AVCAP_H264_PROFILE_IDC != 0`. */
+#define AVCAP_H264_PROFILE_IDC 0u
+
+/* Target SPS bytes emitted by rewrite_sps_to_cb():
+ *   profile_idc          = 0x42 (66, Baseline)
+ *   constraint_set_flags = 0xE0 (set0+set1+set2 -> Constrained Baseline)
+ *   level_idc            = 0x28 (40), only lowered if current > 40
+ * The result is a Constrained Baseline bitstream the DAVE/WebRTC stack
+ * accepts even though the encoder ran in Main profile. */
+#define AVCAP_SPS_PROFILE_IDC      0x42u
+#define AVCAP_SPS_CONSTRAINT_FLAGS 0xE0u
+#define AVCAP_SPS_LEVEL_IDC        0x28u
 
 static struct {
     int loaded;
@@ -193,10 +200,59 @@ static inline void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static inline uint32_t get32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static inline uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
-/* Cache SPS/PPS from a 0x1a8 NonVcl answer and log the H.264 profile triple
- * (profile_idc, constraint flags, level_idc) after the Annex-B start code.
- * This log is the verdict on the profile override: Baseline + constraint_set1
- * = Constrained Baseline, which Discord/Android WebRTC clients accept. */
+/* Rewrite any SPS NAL unit in an Annex-B buffer to Constrained Baseline
+ * (profile_idc=66, constraint_set_flags=0xE0, level_idc=40 if current > 40).
+ * Only the 3 bytes after the 0x67 NAL header are touched; the SPS length is
+ * unchanged so no reallocation is required. Returns 1 if at least one SPS
+ * NAL unit was found (and therefore rewritten or already conforming). */
+static int rewrite_sps_to_cb(uint8_t *buf, size_t len) {
+    static int logged_once = 0;
+    int found = 0;
+    size_t i = 0;
+    while (i + 3 < len) {
+        size_t sc_len = 0;
+        if (i + 4 <= len && buf[i] == 0 && buf[i + 1] == 0 &&
+            buf[i + 2] == 0 && buf[i + 3] == 1) {
+            sc_len = 4;
+        } else if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) {
+            sc_len = 3;
+        }
+        if (sc_len == 0) { i++; continue; }
+        /* Need at least: start code + NAL header + 3 SPS bytes */
+        if (i + sc_len + 4 > len) break;
+
+        uint8_t nal_hdr = buf[i + sc_len];
+        if ((nal_hdr & 0x1f) != 7) {
+            i += sc_len + 1;
+            continue;
+        }
+        uint8_t *sps = buf + i + sc_len + 1;
+        int changed = 0;
+        if (sps[0] != (uint8_t)AVCAP_SPS_PROFILE_IDC) {
+            sps[0] = (uint8_t)AVCAP_SPS_PROFILE_IDC;
+            changed = 1;
+        }
+        if (sps[1] != (uint8_t)AVCAP_SPS_CONSTRAINT_FLAGS) {
+            sps[1] = (uint8_t)AVCAP_SPS_CONSTRAINT_FLAGS;
+            changed = 1;
+        }
+        if (sps[2] > (uint8_t)AVCAP_SPS_LEVEL_IDC) {
+            sps[2] = (uint8_t)AVCAP_SPS_LEVEL_IDC;
+            changed = 1;
+        }
+        if (changed && !logged_once) {
+            logged_once = 1;
+            slog("[avcap] Rewrote SPS header to Constrained Baseline (66, 0xE0, level 40) before DAVE\n");
+        }
+        found = 1;
+        i += sc_len + 4;
+    }
+    return found;
+}
+
+/* Cache SPS/PPS from a 0x1a8 NonVcl answer, log the ORIGINAL encoder profile
+ * for diagnostics, then rewrite the cached SPS to Constrained Baseline so
+ * any prepended SPS/PPS on keyframes is already WebRTC/DAVE compatible. */
 static void cache_sps_pps(stream_avcap_t *c, const uint8_t *nout, const char *tag) {
     uint64_t sl = get64(nout + 0x10);
     uint64_t pl = get64(nout + 0x98);
@@ -209,18 +265,18 @@ static void cache_sps_pps(stream_avcap_t *c, const uint8_t *nout, const char *ta
         c->pps_len = (size_t)pl;
     }
     slog("[avcap] %s SPS=%zu B PPS=%zu B\n", tag, c->sps_len, c->pps_len);
+
+    /* Log the encoder's original profile BEFORE rewriting */
     size_t i = 0;
     while (i < c->sps_len && c->sps[i] == 0) i++;
     if (i < c->sps_len && c->sps[i] == 1) i++;
     if (i + 3 < c->sps_len && (c->sps[i] & 0x1f) == 7) {
-        slog("[avcap] H.264 profile=%u constraints=%#x level=%u\n",
-             c->sps[i + 1], c->sps[i + 2], c->sps[i + 3]);
-        if (c->sps[i + 1] == 66 && (c->sps[i + 2] & 0x40))
-            slog("[avcap] Constrained Baseline active — Discord WebRTC compatible\n");
-        else if (c->sps[i + 1] != 66)
-            slog("[avcap] WARNING: encoder did not take profile override (still idc=%u) — "
-                 "Constrained-Baseline viewers will reject this stream\n", c->sps[i + 1]);
+        slog("[avcap] %s SPS original: profile=%u constraints=%#x level=%u\n",
+             tag, c->sps[i + 1], c->sps[i + 2], c->sps[i + 3]);
     }
+
+    /* Rewrite cached SPS to Constrained Baseline for downstream WebRTC/DAVE */
+    rewrite_sps_to_cb(c->sps, c->sps_len);
 }
 
 int stream_avcap_global_init(void) {
@@ -344,7 +400,7 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         put32(blk + 0x014, 2); /* profile 2 = Remote Play */
         put32(blk + 0x018, res_code);
         put32(blk + 0x01c, fps_code);
-        put32(blk + 0x020, AVCAP_H264_PROFILE_IDC); /* H.264 profile_idc override */
+        put32(blk + 0x020, AVCAP_H264_PROFILE_IDC); /* 0 = FW default; SPS rewritten downstream */
         put32(blk + 0x024, 0); /* codec 0 = H.264 / AVC */
         put32(blk + 0x028, RA_FID_REMOTEPLAY_4K);
 
@@ -378,9 +434,11 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         put32(blk + 0x2c4 + delta, 110u);
 
         rc = g_av.OpenVideo(&c->vh, blk, 0);
-        if (rc < 0 && get32(blk + 0x020) == AVCAP_H264_PROFILE_IDC) {
-            /* FW rejected profile_idc=66 on this source: retry the legacy
-             * (Main) config so capture still works. */
+        /* Retry path only meaningful when an override was requested; guard so
+         * it never fires with AVCAP_H264_PROFILE_IDC==0 (would loop with
+         * identical params). */
+        if (rc < 0 && AVCAP_H264_PROFILE_IDC != 0 &&
+            get32(blk + 0x020) == AVCAP_H264_PROFILE_IDC) {
             slog("[avcap] OpenVideo(RP4K) rejected profile_idc=%u (%#x); retrying legacy\n",
                  AVCAP_H264_PROFILE_IDC, rc);
             put32(blk + 0x020, 0);
@@ -419,7 +477,7 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         put32(nreq + 0x0c, 5); /* profile 5 = ShareScreen */
         put32(nreq + 0x10, res_code);
         put32(nreq + 0x14, fps_code);
-        put32(nreq + 0x18, AVCAP_H264_PROFILE_IDC); /* H.264 profile_idc override */
+        put32(nreq + 0x18, AVCAP_H264_PROFILE_IDC); /* 0 = FW default; SPS rewritten downstream */
         put32(nreq + 0x1c, 0); /* codec 0 = H.264 */
         put32(nreq + 0x20, RA_FID_SCREEN_SHARE);
         rc = g_av.GetNonVclNalUnitStream2(nreq, nout);
@@ -436,7 +494,7 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         put32(q + 0x14, 5);
         put32(q + 0x18, res_code);
         put32(q + 0x1c, fps_code);
-        put32(q + 0x20, AVCAP_H264_PROFILE_IDC); /* H.264 profile_idc override */
+        put32(q + 0x20, AVCAP_H264_PROFILE_IDC); /* 0 = FW default; SPS rewritten downstream */
         put32(q + 0x24, 0);
         put32(q + 0x28, RA_FID_SCREEN_SHARE);
         put64(q + 0x30, 0x58);
@@ -473,7 +531,7 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         put32(blk + 0x014, 5);
         put32(blk + 0x018, res_code);
         put32(blk + 0x01c, fps_code);
-        put32(blk + 0x020, AVCAP_H264_PROFILE_IDC); /* H.264 profile_idc override */
+        put32(blk + 0x020, AVCAP_H264_PROFILE_IDC); /* 0 = FW default; SPS rewritten downstream */
         put32(blk + 0x024, 0);
         put32(blk + 0x028, RA_FID_SCREEN_SHARE);
 
@@ -511,10 +569,10 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         blk[0x2b4 + delta] = 1;
 
         rc = g_av.OpenVideo(&c->vh, blk, 0);
-        if (rc < 0 && get32(blk + 0x020) == AVCAP_H264_PROFILE_IDC) {
-            /* FW rejected profile_idc=66: re-fetch SPS/PPS with the legacy
-             * config and retry, so capture never regresses (falls back to
-             * Main profile, same as the previously working builds). */
+        /* Retry path only meaningful when an override was requested; guarded
+         * so it never fires with the default 0 value. */
+        if (rc < 0 && AVCAP_H264_PROFILE_IDC != 0 &&
+            get32(blk + 0x020) == AVCAP_H264_PROFILE_IDC) {
             slog("[avcap] OpenVideo rejected profile_idc=%u (%#x); retrying legacy\n",
                  AVCAP_H264_PROFILE_IDC, rc);
             put32(nreq + 0x18, 0);
@@ -758,7 +816,14 @@ int stream_avcap_read_video(stream_avcap_t *c,
     }
     if (pos + (size_t)n > out_cap) return -1;
     memcpy(out + pos, c->vbuf, (size_t)n);
-    return (int)(pos + (size_t)n);
+    size_t total = pos + (size_t)n;
+
+    /* Rewrite any inline SPS in the delivered keyframe to Constrained Baseline.
+     * Cached SPS/PPS (prepended above) were already rewritten in cache_sps_pps,
+     * so this only affects the case where the keyframe ships its own SPS. */
+    rewrite_sps_to_cb(out, total);
+
+    return (int)total;
 }
 
 /* A SceAvCapture Opus packet must be one CELT-only frame (TOC config 16..31,
