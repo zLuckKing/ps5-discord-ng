@@ -813,6 +813,7 @@ static void *stream_session_thread(void *arg) {
                 } else if (send_ready) {
                     ws_send_json(vws, {{"op", 23}, {"d", {{"transition_id", tid}}}});
                 } else if (tid == 0) {
+                    ws_send_json(vws, {{"op", 15}, {"d", {{"any", 100}}}});
                     g_stream_force_kf.store(1);
                 }
             }
@@ -900,7 +901,7 @@ static void *stream_session_thread(void *arg) {
                             }},
                             {"codecs", json::array({
                                 {{"name", "opus"}, {"type", "audio"}, {"priority", 1000}, {"payload_type", 120}},
-                                {{"name", "H264"}, {"type", "video"}, {"priority", 1000}, {"payload_type", 103},
+                                {{"name", "H264"}, {"type", "video"}, {"priority", 2000}, {"payload_type", 103},
                                  {"rtx_payload_type", 104}, {"encode", true}, {"decode", true}}
                             })}
                         }}
@@ -958,6 +959,7 @@ static void *stream_session_thread(void *arg) {
                             })}
                         }}
                     });
+                    ws_send_json(vws, {{"op", 15}, {"d", {{"any", 100}}}});
 
                     /* Start Avcap2 HW capture & pumps! */
                     if (!pumps_started) {
