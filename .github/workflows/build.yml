@@ -19,7 +19,8 @@ jobs:
           sudo apt-get install -y \
             clang-18 lld-18 llvm-18 \
             make cmake ninja-build pkg-config \
-            git curl wget xz-utils python3
+            git curl wget xz-utils python3 \
+            nasm
 
       - name: Install PS5 Payload SDK
         run: |
