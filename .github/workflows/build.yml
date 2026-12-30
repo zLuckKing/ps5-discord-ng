@@ -10,8 +10,10 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
+      - name: Checkout (with submodules)
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Install host build deps
         run: |
@@ -28,6 +30,21 @@ jobs:
           sudo tar xf ps5-payload-dev.tar.gz -C /
           echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> $GITHUB_ENV
           test -f /opt/ps5-payload-sdk/toolchain/prospero.sh
+
+      - name: Diagnostics — repo structure
+        run: |
+          echo "=== repo root ==="
+          ls -la
+          echo "=== .gitmodules ==="
+          cat .gitmodules 2>/dev/null || echo "(no .gitmodules)"
+          echo "=== find dave ==="
+          find . -iname '*dave*' 2>/dev/null | head -40 || true
+          echo "=== stream/ ==="
+          ls -la stream/ 2>/dev/null || true
+          echo "=== probes/ ==="
+          ls -la probes/ 2>/dev/null || true
+          echo "=== probes/build_dave_test.sh (first 80 lines) ==="
+          head -80 probes/build_dave_test.sh 2>/dev/null || echo "(not found)"
 
       - name: Build OpenH264 (decoder + encoder)
         run: |
@@ -65,13 +82,19 @@ jobs:
           REAL=/opt/ps5-payload-sdk/bin/prospero-clang.real
           WS="$GITHUB_WORKSPACE"
           INCS=(-I"$WS/.deps/local/include" -I"$WS/.deps/local/include/openh264")
+          if [ -n "${DAVE_INC_PATH:-}" ]; then
+            INCS+=(-I"$DAVE_INC_PATH")
+          fi
           LIBS=(-L"$WS/.deps/local/lib" -lopenh264 -lstdc++ -lpthread -lm)
+          if [ -n "${DAVE_LIB_PATH:-}" ] && [ -f "$DAVE_LIB_PATH/libdave.a" ]; then
+            LIBS+=(-L"$DAVE_LIB_PATH" -ldave)
+          fi
           has_c=0
           for a in "$@"; do [[ "$a" == "-c" ]] && has_c=1 && break; done
           if [ "$has_c" = "1" ]; then
-            exec "$REAL" "${INCS[@]}" "$@"
+            exec "$REAL" -Wno-unused-function "${INCS[@]}" "$@"
           else
-            exec "$REAL" "${INCS[@]}" "$@" "${LIBS[@]}"
+            exec "$REAL" -Wno-unused-function "${INCS[@]}" "$@" "${LIBS[@]}"
           fi
           WRAPPER_EOF
           sed 's|prospero-clang\b|prospero-clang++|' /tmp/shims/prospero-clang > /tmp/shims/prospero-clang++
@@ -86,11 +109,7 @@ jobs:
           set -euo pipefail
           F="stream/stream_avcap.c"
           cp "$F" "$F.bak"
-
-          # 1) newline faltando
           perl -i -0pe 's/\}#define AVCAP_ERR_BUSY/}\n\n#define AVCAP_ERR_BUSY/g' "$F"
-
-          # 2) vtable + self para todos os métodos
           perl -i -pe 's/tc->dec->Uninitialize\(\)/(*tc->dec)->Uninitialize(tc->dec)/g' "$F"
           perl -i -pe 's/tc->enc->Uninitialize\(\)/(*tc->enc)->Uninitialize(tc->enc)/g' "$F"
           perl -i -pe 's/tc->dec->Initialize\(&dp\)/(*tc->dec)->Initialize(tc->dec, &dp)/g' "$F"
@@ -98,37 +117,52 @@ jobs:
           perl -i -pe 's/tc->enc->InitializeExt\(&p\)/(*tc->enc)->InitializeExt(tc->enc, &p)/g' "$F"
           perl -i -pe 's/tc->enc->EncodeFrame\(&pic, &info\)/(*tc->enc)->EncodeFrame(tc->enc, &pic, &info)/g' "$F"
           perl -i -pe 's/tc->dec->DecodeFrameNoDelay\(/(*tc->dec)->DecodeFrameNoDelay(tc->dec, /g' "$F"
-
-          # 3) uiProfileIdc + spatial layer config (CORRETO: profile no layer,
-          #    iEntropyCodingModeFlag no topo do SEncParamExt)
           perl -i -0pe 's/^([ \t]*)p\.uiProfileIdc\s*=\s*PRO_BASELINE;\n/$1p.iSpatialLayerNum = 1;\n$1p.iTemporalLayerNum = 1;\n$1p.sSpatialLayers[0].uiProfileIdc = PRO_BASELINE;\n$1p.sSpatialLayers[0].iVideoWidth = w;\n$1p.sSpatialLayers[0].iVideoHeight = h;\n$1p.sSpatialLayers[0].fFrameRate = 30.0f;\n$1p.sSpatialLayers[0].iSpatialBitrate = 3500000;\n$1p.sSpatialLayers[0].iMaxSpatialBitrate = 3500000;\n/mg' "$F"
-
-          # 4) CORREÇÃO DESTA ITERAÇÃO: iEntropyCodingModeFlag fica no TOPO
-          #    de SEncParamExt, não em SSpatialLayerConfig. Se o patch antigo
-          #    tiver movido para sSpatialLayers[0], reverte.
           perl -i -0pe 's/^([ \t]*)p\.sSpatialLayers\[0\]\.iEntropyCodingModeFlag\s*=\s*0;\n/$1p.iEntropyCodingModeFlag = 0;\n/mg' "$F"
-
           echo "=== Sanity check ==="
-          echo "double-deref decoder: $(grep -c '(\*tc->dec)->' "$F" || true) (esperado >=4)"
-          echo "double-deref encoder: $(grep -c '(\*tc->enc)->' "$F" || true) (esperado >=4)"
-          echo "spatial layer profile: $(grep -c 'sSpatialLayers\[0\].uiProfileIdc' "$F" || true) (esperado 1)"
-          echo "entropy top-level: $(grep -c 'p\.iEntropyCodingModeFlag' "$F" || true) (esperado 1)"
-          echo "entropy errado no layer: $(grep -c 'sSpatialLayers\[0\]\.iEntropyCodingModeFlag' "$F" || true) (esperado 0)"
-          echo "newline faltando: $(grep -c '}#define' "$F" || true) (esperado 0)"
+          echo "double-deref decoder: $(grep -c '(\*tc->dec)->' "$F" || true)"
+          echo "double-deref encoder: $(grep -c '(\*tc->enc)->' "$F" || true)"
+          echo "spatial layer profile: $(grep -c 'sSpatialLayers\[0\].uiProfileIdc' "$F" || true)"
 
       - name: Build ps5-discord-ng payload
         run: |
           set -euo pipefail
           export PATH="/opt/ps5-payload-sdk/bin:$PATH"
           source /opt/ps5-payload-sdk/toolchain/prospero.sh
-          export C_INCLUDE_PATH="$GITHUB_WORKSPACE/.deps/local/include/openh264:$GITHUB_WORKSPACE/.deps/local/include:$GITHUB_WORKSPACE/.deps/local/lib"
+
+          # Locate dave headers dynamically (parent of dave/ dir)
+          DAVE_H=$(find "$GITHUB_WORKSPACE" -path '*/dave/dave.h' 2>/dev/null | head -1 || true)
+          if [ -n "$DAVE_H" ]; then
+            export DAVE_INC_PATH=$(dirname $(dirname "$DAVE_H"))
+            echo "[dave] include root: $DAVE_INC_PATH"
+          else
+            echo "[dave] WARNING: dave/dave.h not found in repo"
+          fi
+
+          DAVE_LIB=$(find "$GITHUB_WORKSPACE" -name 'libdave.a' 2>/dev/null | head -1 || true)
+          if [ -n "$DAVE_LIB" ]; then
+            export DAVE_LIB_PATH=$(dirname "$DAVE_LIB")
+            echo "[dave] lib dir: $DAVE_LIB_PATH"
+          fi
+
+          # Build C_INCLUDE_PATH / CFLAGS / LIBRARY_PATH
+          BASE_INC="$GITHUB_WORKSPACE/.deps/local/include/openh264:$GITHUB_WORKSPACE/.deps/local/include:$GITHUB_WORKSPACE/.deps/local/lib"
+          if [ -n "${DAVE_INC_PATH:-}" ]; then
+            export C_INCLUDE_PATH="$DAVE_INC_PATH:$BASE_INC"
+            export CFLAGS="-I$DAVE_INC_PATH -I$GITHUB_WORKSPACE/.deps/local/include/openh264 -I$GITHUB_WORKSPACE/.deps/local/include"
+          else
+            export C_INCLUDE_PATH="$BASE_INC"
+            export CFLAGS="-I$GITHUB_WORKSPACE/.deps/local/include/openh264 -I$GITHUB_WORKSPACE/.deps/local/include"
+          fi
           export CPLUS_INCLUDE_PATH="$C_INCLUDE_PATH"
-          export LIBRARY_PATH="$GITHUB_WORKSPACE/.deps/local/lib"
+          export LIBRARY_PATH="$GITHUB_WORKSPACE/.deps/local/lib${DAVE_LIB_PATH:+:$DAVE_LIB_PATH}"
+
           cp "$GITHUB_WORKSPACE/.deps/local/include/openh264/"*.h stream/ 2>/dev/null || true
-          echo "=== Executando src/build_payload.sh ==="
+
+          echo "=== Building ==="
           chmod +x src/build_payload.sh
           bash src/build_payload.sh
-          echo "=== ELFs gerados ==="
+          echo "=== ELFs generated ==="
           find . -maxdepth 3 -name '*.elf' -exec ls -la {} \;
 
       - name: Upload ELF
