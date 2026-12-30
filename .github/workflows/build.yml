@@ -84,9 +84,6 @@ jobs:
           sudo ln -sf /tmp/shims/prospero-clang /opt/ps5-payload-sdk/bin/prospero-clang
           sudo ln -sf /tmp/shims/prospero-clang++ /opt/ps5-payload-sdk/bin/prospero-clang++
 
-          echo "=== toolchain dir ==="
-          sudo ls -la /opt/ps5-payload-sdk/toolchain/ || true
-
           REAL_TC=$(sudo find /opt/ps5-payload-sdk/toolchain/ -maxdepth 1 \
                         -name '*.cmake' 2>/dev/null | head -1 || true)
           echo "REAL_TC=$REAL_TC"
@@ -102,7 +99,6 @@ jobs:
             target="/opt/ps5-payload-sdk/toolchain/$name"
             if ! sudo test -e "$target"; then
               sudo ln -sf "$REAL_TC" "$target"
-              echo "symlink: $target -> $REAL_TC"
             fi
           done
 
@@ -111,7 +107,6 @@ jobs:
           fi
           CMAKE_BIN=$(command -v cmake || true)
           if [ -z "$CMAKE_BIN" ]; then CMAKE_BIN=/usr/local/bin/cmake; fi
-          echo "CMAKE_BIN=$CMAKE_BIN"
 
           cat > /tmp/custom-prospero-cmake.sh <<SCRIPT_EOF
           #!/bin/bash
@@ -133,11 +128,6 @@ jobs:
           SCRIPT_EOF
           sudo install -m 0755 /tmp/custom-prospero-cmake.sh /opt/ps5-payload-sdk/bin/prospero-cmake
 
-          echo "=== prospero-cmake replaced ==="
-          sudo head -20 /opt/ps5-payload-sdk/bin/prospero-cmake
-          echo "=== final toolchain dir ==="
-          sudo ls -la /opt/ps5-payload-sdk/toolchain/
-
       - name: Patch stream_avcap.c (OpenH264 v2.6.0 API + newline)
         run: |
           set -euo pipefail
@@ -153,10 +143,6 @@ jobs:
           perl -i -pe 's/tc->dec->DecodeFrameNoDelay\(/(*tc->dec)->DecodeFrameNoDelay(tc->dec, /g' "$F"
           perl -i -0pe 's/^([ \t]*)p\.uiProfileIdc\s*=\s*PRO_BASELINE;\n/$1p.iSpatialLayerNum = 1;\n$1p.iTemporalLayerNum = 1;\n$1p.sSpatialLayers[0].uiProfileIdc = PRO_BASELINE;\n$1p.sSpatialLayers[0].iVideoWidth = w;\n$1p.sSpatialLayers[0].iVideoHeight = h;\n$1p.sSpatialLayers[0].fFrameRate = 30.0f;\n$1p.sSpatialLayers[0].iSpatialBitrate = 3500000;\n$1p.sSpatialLayers[0].iMaxSpatialBitrate = 3500000;\n/mg' "$F"
           perl -i -0pe 's/^([ \t]*)p\.sSpatialLayers\[0\]\.iEntropyCodingModeFlag\s*=\s*0;\n/$1p.iEntropyCodingModeFlag = 0;\n/mg' "$F"
-          echo "=== Sanity check ==="
-          echo "double-deref decoder: $(grep -c '(\*tc->dec)->' "$F" || true)"
-          echo "double-deref encoder: $(grep -c '(\*tc->enc)->' "$F" || true)"
-          echo "spatial layer profile: $(grep -c 'sSpatialLayers\[0\].uiProfileIdc' "$F" || true)"
 
       - name: Build DAVE dependencies (libdave, mlspp, BoringSSL, opus, json)
         run: |
@@ -166,12 +152,34 @@ jobs:
           export PATH="$PS5_PAYLOAD_SDK/bin:$PATH"
           source /opt/ps5-payload-sdk/toolchain/prospero.sh
           export PKG_CONFIG_PATH="$HOME/dave-ps5-test/prefix/lib/pkgconfig:$HOME/dave-ps5-test/prefix/share/pkgconfig:${PKG_CONFIG_PATH:-}"
-          mkdir -p "$HOME/dave-ps5-test/prefix/include" \
-                   "$HOME/dave-ps5-test/prefix/lib"
+
+          SYSROOT_PREFIX="$PS5_PAYLOAD_SDK/target$HOME/dave-ps5-test/prefix"
+          REAL_PREFIX="$HOME/dave-ps5-test/prefix"
+
+          # CMake prepends CMAKE_SYSROOT to CMAKE_INSTALL_PREFIX.
+          # Prepare SYSROOT_PREFIX for CMake installs, then copy to REAL_PREFIX.
+          sudo mkdir -p "$SYSROOT_PREFIX/include" "$SYSROOT_PREFIX/lib" "$SYSROOT_PREFIX/share"
+          sudo chmod -R a+rwX "$SYSROOT_PREFIX"
+          mkdir -p "$REAL_PREFIX/include" "$REAL_PREFIX/lib" "$REAL_PREFIX/share"
+
+          echo "=== prefix layout ==="
+          ls -la "$REAL_PREFIX"
+          ls -la "$SYSROOT_PREFIX"
+
           echo "=== env vars related to cmake ==="
           env | grep -i cmake || echo "(none)"
           command -v prospero-cmake
           bash probes/build_dave_test.sh
+
+          # Copy sysroot-prefix content to real-prefix if anything was installed there
+          if [ -n "$(sudo find "$SYSROOT_PREFIX" -type f 2>/dev/null | head -1)" ]; then
+            echo "=== copying from sysroot-prefix to real-prefix ==="
+            sudo cp -a "$SYSROOT_PREFIX/." "$REAL_PREFIX/"
+            sudo chmod -R a+rX "$REAL_PREFIX"
+          fi
+
+          echo "=== installed files in prefix ==="
+          find "$REAL_PREFIX" -maxdepth 3 -type f 2>/dev/null | head -50 || true
 
       - name: Build ps5-discord-ng payload
         run: |
