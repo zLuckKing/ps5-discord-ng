@@ -1,0 +1,67 @@
+name: Build ps5-discord-ng.elf
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+
+      - name: Install host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build llvm clang lld git make python3 unzip wget
+
+      - name: Download official ps5-payload-sdk.zip release
+        run: |
+          wget -O /tmp/ps5-payload-sdk.zip \
+            https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
+          mkdir -p "$HOME/ps5-payload-sdk"
+          unzip -q /tmp/ps5-payload-sdk.zip -d "$HOME/ps5-payload-sdk"
+          chmod +x "$HOME/ps5-payload-sdk/bin/"* || true
+          # DEPENDENCIES.md: release v0.50 is too old (missing FW 14.x support).
+          # If the latest release still fails, build the SDK from source instead:
+          #   git clone https://github.com/ps5-payload-dev/sdk "$HOME/ps5-payload-sdk-src"
+          #   cd "$HOME/ps5-payload-sdk-src" && make
+          #   rm -rf "$HOME/ps5-payload-sdk" && mv "$HOME/ps5-payload-sdk-src" "$HOME/ps5-payload-sdk"
+          "$HOME/ps5-payload-sdk/bin/prospero-clang" --version || \
+            (echo "::error::prospero-clang not runnable — see the source-build fallback in this step" && exit 1)
+
+      # Reuses the built third-party libs across runs; delete the cache to
+      # force a rebuild after changing a library version in DEPENDENCIES.md.
+      - name: Cache third-party static libs (libdave, mlspp, BoringSSL, Opus)
+        uses: actions/cache@v4
+        with:
+          path: ~/dave-ps5-test/prefix
+          key: dave-libs-${{ runner.os }}-v1
+
+      - name: Build third-party static libs (probes/build_dave_test.sh)
+        env:
+          LLVM_CONFIG: ${{ env.LLVM_CONFIG }}
+        run: |
+          export LLVM_CONFIG="${LLVM_CONFIG:-$(command -v llvm-config-18 || command -v llvm-config || true)}"
+          bash probes/build_dave_test.sh
+
+      - name: Build payload (src/build_payload.sh, with prospero-strip --strip-debug)
+        run: |
+          export LLVM_CONFIG="${LLVM_CONFIG:-$(command -v llvm-config-18 || command -v llvm-config || true)}"
+          bash src/build_payload.sh
+
+      - name: Verify ELF
+        run: |
+          file out/ps5-discord-ng.elf
+          ls -lh out/ps5-discord-ng.elf
+
+      - name: Upload ps5-discord-ng.elf artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps5-discord-ng-elf
+          path: out/ps5-discord-ng.elf
+          if-no-files-found: error
+          
