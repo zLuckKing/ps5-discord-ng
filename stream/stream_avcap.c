@@ -144,17 +144,18 @@ static void ra4k_release(void) {
     size_t yuv_cap;
     int logged_active;
     uint64_t frame_count;
+    int sps_pps_fed;
 };
 
 static void transcode_teardown(struct transcode_ctx *tc) {
     if (!tc) return;
     if (tc->dec) {
-        tc->dec->Uninitialize();
+        (*tc->dec)->Uninitialize(tc->dec);
         WelsDestroyDecoder(tc->dec);
         tc->dec = NULL;
     }
     if (tc->enc) {
-        tc->enc->Uninitialize();
+        (*tc->enc)->Uninitialize(tc->enc);
         WelsDestroySVCEncoder(tc->enc);
         tc->enc = NULL;
     }
@@ -172,7 +173,7 @@ static int transcode_init_decoder(struct transcode_ctx *tc) {
     dp.uiTargetDqLayer = (uint8_t)-1;
     dp.eEcActiveIdc = ERROR_CON_SLICE_COPY;
     dp.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
-    if (tc->dec->Initialize(&dp) != 0) {
+    if ((*tc->dec)->Initialize(tc->dec, &dp) != 0) {
         slog("[avcap] OpenH264 decoder Initialize failed\n");
         WelsDestroyDecoder(tc->dec);
         tc->dec = NULL;
@@ -185,7 +186,7 @@ static int transcode_init_decoder(struct transcode_ctx *tc) {
 
 static int transcode_init_encoder(struct transcode_ctx *tc, int w, int h) {
     if (tc->enc) {
-        tc->enc->Uninitialize();
+        (*tc->enc)->Uninitialize(tc->enc);
         WelsDestroySVCEncoder(tc->enc);
         tc->enc = NULL;
     }
@@ -195,7 +196,7 @@ static int transcode_init_encoder(struct transcode_ctx *tc, int w, int h) {
     }
     SEncParamExt p;
     memset(&p, 0, sizeof(p));
-    tc->enc->GetDefaultParams(&p);
+    (*tc->enc)->GetDefaultParams(tc->enc, &p);
     p.iUsageType             = SCREEN_CONTENT_REAL_TIME;
     p.iPicWidth              = w;
     p.iPicHeight             = h;
@@ -205,12 +206,19 @@ static int transcode_init_encoder(struct transcode_ctx *tc, int w, int h) {
     p.uiIntraPeriod          = 60;
     p.eSpsPpsIdStrategy      = CONSTANT_ID;
     p.iEntropyCodingModeFlag = 0;
-    p.uiProfileIdc           = PRO_BASELINE;
+    p.iSpatialLayerNum = 1;
+    p.iTemporalLayerNum = 1;
+    p.sSpatialLayers[0].uiProfileIdc = PRO_BASELINE;
+    p.sSpatialLayers[0].iVideoWidth = w;
+    p.sSpatialLayers[0].iVideoHeight = h;
+    p.sSpatialLayers[0].fFrameRate = 30.0f;
+    p.sSpatialLayers[0].iSpatialBitrate = 3500000;
+    p.sSpatialLayers[0].iMaxSpatialBitrate = 3500000;
     p.iMultipleThreadIdc     = 4;
     p.bEnableFrameSkip       = true;
     p.iMaxQp                 = 42;
     p.iMinQp                 = 18;
-    if (tc->enc->InitializeExt(&p) != 0) {
+    if ((*tc->enc)->InitializeExt(tc->enc, &p) != 0) {
         slog("[avcap] OpenH264 encoder InitializeExt failed (w=%d h=%d)\n", w, h);
         WelsDestroySVCEncoder(tc->enc);
         tc->enc = NULL;
@@ -243,12 +251,54 @@ static int transcode_init(struct transcode_ctx *tc, int w, int h) {
 }
 
 static int transcode_decode_frame(struct transcode_ctx *tc,
+                                  const uint8_t *sps, size_t sps_len,
+                                  const uint8_t *pps, size_t pps_len,
                                   const uint8_t *annexb, size_t len) {
     if (!tc->dec) return -1;
+
+    if (!tc->sps_pps_fed && sps_len > 0 && pps_len > 0) {
+        static const uint8_t sc[4] = {0, 0, 0, 1};
+        uint8_t sps_buf[0x100];
+        uint8_t pps_buf[0x100];
+        size_t sps_total, pps_total;
+
+        int has_sps_sc = (sps_len >= 3 && sps[0] == 0 && sps[1] == 0 &&
+                          (sps[2] == 1 || (sps_len >= 4 && sps[2] == 0 && sps[3] == 1)));
+        int has_pps_sc = (pps_len >= 3 && pps[0] == 0 && pps[1] == 0 &&
+                          (pps[2] == 1 || (pps_len >= 4 && pps[2] == 0 && pps[3] == 1)));
+
+        if (has_sps_sc) {
+            memcpy(sps_buf, sps, sps_len);
+            sps_total = sps_len;
+        } else {
+            memcpy(sps_buf, sc, 4);
+            memcpy(sps_buf + 4, sps, sps_len);
+            sps_total = 4 + sps_len;
+        }
+        if (has_pps_sc) {
+            memcpy(pps_buf, pps, pps_len);
+            pps_total = pps_len;
+        } else {
+            memcpy(pps_buf, sc, 4);
+            memcpy(pps_buf + 4, pps, pps_len);
+            pps_total = 4 + pps_len;
+        }
+
+        unsigned char *pd[3] = {NULL, NULL, NULL};
+        SBufferInfo si;
+        memset(&si, 0, sizeof(si));
+        (*tc->dec)->DecodeFrameNoDelay(tc->dec, sps_buf, (int)sps_total, pd, &si);
+        memset(&si, 0, sizeof(si));
+        (*tc->dec)->DecodeFrameNoDelay(tc->dec, pps_buf, (int)pps_total, pd, &si);
+        tc->sps_pps_fed = 1;
+        slog("[avcap] OpenH264 decoder: fed SPS (%zu B) + PPS (%zu B) before first frame\n",
+             sps_len, pps_len);
+    }
+
     unsigned char *pData[3] = {NULL, NULL, NULL};
     SBufferInfo info;
     memset(&info, 0, sizeof(info));
-    DECODING_STATE st = tc->dec->DecodeFrameNoDelay(
+    DECODING_STATE st = (*tc->dec)->DecodeFrameNoDelay(tc->dec,
                             (const unsigned char *)annexb, (int)len, pData, &info);
     if (st != dsErrorFree) return 0;
     if (info.iBufferStatus != 1) return 0;
@@ -258,6 +308,8 @@ static int transcode_decode_frame(struct transcode_ctx *tc,
     if (w <= 0 || h <= 0) return 0;
 
     if (!tc->enc_inited || w != tc->enc_w || h != tc->enc_h) {
+        slog("[avcap] OpenH264 encoder reinit: %dx%d -> %dx%d\n",
+             tc->enc_w, tc->enc_h, w, h);
         if (transcode_init_encoder(tc, w, h) != 0) return -1;
         size_t need = (size_t)w * h * 3 / 2;
         if (need > tc->yuv_cap) {
@@ -301,15 +353,13 @@ static int transcode_encode_frame(struct transcode_ctx *tc,
     pic.iStride[1] = w / 2;
     pic.iStride[2] = w / 2;
     pic.uiTimeStamp = tc->frame_count++ * 33;
-
     SFrameBSInfo info;
     memset(&info, 0, sizeof(info));
-    if (tc->enc->EncodeFrame(&pic, &info) != cmResultSuccess) {
+    if ((*tc->enc)->EncodeFrame(tc->enc, &pic, &info) != cmResultSuccess) {
         slog("[avcap] OpenH264 EncodeFrame failed\n");
         return -1;
     }
     if (info.eFrameType == videoFrameTypeSkip) return 0;
-
     size_t total = 0;
     for (int i = 0; i < info.iLayerNum; i++) {
         const SLayerBSInfo *layer = &info.sLayerInfo[i];
@@ -336,6 +386,8 @@ static int transcode_encode_frame(struct transcode_ctx *tc,
     struct transcode_ctx tc;
     int transcode_ok;
     uint8_t *xbuf; size_t xcap;
+    uint8_t sps[0x80]; size_t sps_len;
+    uint8_t pps[0x80]; size_t pps_len;
     float pcm_ring[4096 * 2];
     size_t pcm_frames;
     OpusEncoder *opus;
@@ -348,6 +400,20 @@ static inline void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static inline void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static inline uint32_t get32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static inline uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+static void cache_sps_pps(stream_avcap_t *c, const uint8_t *nout, const char *tag) {
+    uint64_t sl = get64(nout + 0x10);
+    uint64_t pl = get64(nout + 0x98);
+    if (sl > 0 && sl <= sizeof(c->sps)) {
+        memcpy(c->sps, nout + 0x18, (size_t)sl);
+        c->sps_len = (size_t)sl;
+    }
+    if (pl > 0 && pl <= sizeof(c->pps)) {
+        memcpy(c->pps, nout + 0xa0, (size_t)pl);
+        c->pps_len = (size_t)pl;
+    }
+    slog("[avcap] %s SPS=%zu B PPS=%zu B\n", tag, c->sps_len, c->pps_len);
+}
 
 int stream_avcap_global_init(void) {
     if (g_av.loaded) return 0;
@@ -444,6 +510,13 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         put32(blk + 0x2c4 + delta, 110u);
         rc = g_av.OpenVideo(&c->vh, blk, 0);
         if (rc < 0) { slog("[avcap] OpenVideo(RP4K) failed: %#x\n", rc); goto fail; }
+
+        /* Fetch SPS/PPS for RP4K source (delivered only via GetNonVclNalUnitStream) */
+        uint8_t nout[0x1a8] = {0};
+        put32(nout + 0x00, sizeof(nout));
+        int rc2 = g_av.GetNonVclNalUnitStream(c->vh, nout);
+        if (rc2 >= 0) cache_sps_pps(c, nout, "RP4K");
+        else slog("[avcap] GetNonVclNalUnitStream(RP4K) failed: %#x\n", rc2);
     } else {
         if (g_av.ra_change_state) {
             int crc = g_av.ra_change_state(RA_FID_SCREEN_SHARE, "RUNNING", 0, (uint32_t)getpid());
@@ -460,7 +533,9 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         put32(nreq + 0x0c, 5); put32(nreq + 0x10, res_code);
         put32(nreq + 0x14, fps_code); put32(nreq + 0x18, AVCAP_H264_PROFILE_IDC);
         put32(nreq + 0x1c, 0); put32(nreq + 0x20, RA_FID_SCREEN_SHARE);
-        g_av.GetNonVclNalUnitStream2(nreq, nout);
+        int rc2 = g_av.GetNonVclNalUnitStream2(nreq, nout);
+        if (rc2 >= 0) cache_sps_pps(c, nout, "ShareScreen");
+        else slog("[avcap] GetNonVclNalUnitStream2 failed: %#x\n", rc2);
         uint8_t q[0x90];
         memset(q, 0, sizeof(q));
         put64(q + 0x00, 0x90); put64(q + 0x08, 0x28);
@@ -652,31 +727,58 @@ int stream_avcap_read_video(stream_avcap_t *c,
     uint64_t now = mono_ms();
 
     if (c->transcode_ok && c->xbuf) {
-        int dec = transcode_decode_frame(&c->tc, c->vbuf, (size_t)n);
-        if (dec <= 0) return 0;
-        int out_n = transcode_encode_frame(&c->tc, c->xbuf, c->xcap);
-        if (out_n <= 0) return 0;
-        if (is_keyframe) {
-            int key = 0;
-            for (int i = 0; i + 3 < out_n; i++) {
-                if (c->xbuf[i] == 0 && c->xbuf[i+1] == 0 && c->xbuf[i+2] == 1) {
-                    int t = c->xbuf[i+3] & 0x1f;
-                    if (t == 5) { key = 1; break; }
-                    if (t == 1) break;
+        uint64_t nothing_t0 = 0;
+        int reads = 0;
+        while (1) {
+            int dec = transcode_decode_frame(&c->tc,
+                                             c->sps, c->sps_len,
+                                             c->pps, c->pps_len,
+                                             c->vbuf, (size_t)n);
+            if (dec < 0) return dec;
+            if (dec == 1) {
+                int out_n = transcode_encode_frame(&c->tc, c->xbuf, c->xcap);
+                if (out_n > 0) {
+                    int out_key = 0;
+                    for (int i = 0; i + 3 < out_n; i++) {
+                        if (c->xbuf[i] == 0 && c->xbuf[i+1] == 0 && c->xbuf[i+2] == 1) {
+                            int t = c->xbuf[i+3] & 0x1f;
+                            if (t == 5) { out_key = 1; break; }
+                            if (t == 1) break;
+                        }
+                    }
+                    if (is_keyframe) *is_keyframe = out_key;
+                    if (pts_us) *pts_us = get64(info + 0x00);
+                    uint64_t now2 = mono_ms();
+                    if (!out_key) {
+                        if (now2 - c->last_idr_ms >= 2000u) {
+                            c->last_idr_ms = now2;
+                            stream_avcap_request_keyframe(c);
+                        }
+                    } else {
+                        c->last_idr_ms = now2;
+                    }
+                    if ((size_t)out_n > out_cap) return -1;
+                    memcpy(out, c->xbuf, (size_t)out_n);
+                    return out_n;
                 }
             }
-            *is_keyframe = key;
-        }
-        if (pts_us) *pts_us = get64(info + 0x00);
-        if (!is_keyframe || !*is_keyframe) {
-            if (now - c->last_idr_ms >= 2000u) {
-                c->last_idr_ms = now;
-                stream_avcap_request_keyframe(c);
+            memset(info, 0, sizeof(info));
+            n = g_av.ReadVideo(c->vh, c->vbuf, c->vcap, info, 0);
+            reads++;
+            if (n == AVCAP_NOTHING_YET) {
+                if (nothing_t0 == 0) nothing_t0 = mono_ms();
+                else if (mono_ms() - nothing_t0 >= AVCAP_NOTHING_WAIT_MS) {
+                    slog("[avcap] transcode: %ums of nothing-yet, ending capture (reads=%d)\n",
+                         AVCAP_NOTHING_WAIT_MS, reads);
+                    return AVCAP_NOTHING_YET;
+                }
+                usleep(1000);
+                continue;
             }
-        } else c->last_idr_ms = now;
-        if ((size_t)out_n > out_cap) return -1;
-        memcpy(out, c->xbuf, (size_t)out_n);
-        return out_n;
+            nothing_t0 = 0;
+            if (n == (int)0x8195000e) continue;
+            if (n < 0) return n;
+        }
     }
 
     int key = 0;
@@ -690,7 +792,7 @@ int stream_avcap_read_video(stream_avcap_t *c,
     if (is_keyframe) *is_keyframe = key;
     if (pts_us) *pts_us = get64(info + 0x00);
     if (key) c->last_idr_ms = now;
-    if (!key && now - c->last_idr_ms >= 2000u) {
+    if (!key && now - c->last_idr_ms >= AVCAP_IDR_INTERVAL) {
         c->last_idr_ms = now;
         stream_avcap_request_keyframe(c);
     }
