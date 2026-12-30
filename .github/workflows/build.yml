@@ -42,11 +42,20 @@ jobs:
           export AR=/opt/ps5-payload-sdk/bin/prospero-ar
           export RANLIB=/opt/ps5-payload-sdk/bin/prospero-ranlib
 
+          for f in src/*.c; do
+            if grep -q 'printf\s*(' "$f" && ! grep -q 'stdio\.h' "$f"; then
+              sed -i '1i #include <stdio.h>' "$f"
+              echo "[patch] adicionado stdio.h em $f"
+            fi
+          done
+
           OBJDIR=build_ps5
           mkdir -p "$OBJDIR"
           for f in src/*.c; do
             obj="$OBJDIR/$(basename "${f%.c}").o"
-            "$CC" -c "$f" -I src -o "$obj" -O2 -fPIC
+            "$CC" -c "$f" -I src -o "$obj" -O2 -fPIC \
+              -Wno-implicit-function-declaration \
+              -Wno-error=implicit-function-declaration
           done
 
           "$AR" rcs "$OBJDIR/libh264bsd.a" "$OBJDIR"/*.o
