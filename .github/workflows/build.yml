@@ -1,67 +1,87 @@
-name: Build ps5-discord-ng.elf
+name: Build ps5-discord-ng
 
 on:
   push:
-    branches: ["**"]
+    branches: [ main ]
+  pull_request:
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout fork
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install host build tools
+      - name: Install host build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build llvm clang lld git make python3 unzip wget
+          sudo apt-get install -y \
+            clang-18 lld-18 llvm-18 \
+            make cmake ninja-build pkg-config \
+            git curl xz-utils python3
 
-      - name: Download official ps5-payload-sdk.zip release
+      - name: Fetch PS5 Payload SDK
         run: |
-          wget -O /tmp/ps5-payload-sdk.zip \
-            https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
-          mkdir -p "$HOME/ps5-payload-sdk"
-          unzip -q /tmp/ps5-payload-sdk.zip -d "$HOME"
-          chmod +x "$HOME/ps5-payload-sdk/bin/"* || true
-          # DEPENDENCIES.md: release v0.50 is too old (missing FW 14.x support).
-          # If the latest release still fails, build the SDK from source instead:
-          #   git clone https://github.com/ps5-payload-dev/sdk "$HOME/ps5-payload-sdk-src"
-          #   cd "$HOME/ps5-payload-sdk-src" && make
-          #   rm -rf "$HOME/ps5-payload-sdk" && mv "$HOME/ps5-payload-sdk-src" "$HOME/ps5-payload-sdk"
-          "$HOME/ps5-payload-sdk/bin/prospero-clang" --version || \
-            (echo "::error::prospero-clang not runnable — see the source-build fallback in this step" && exit 1)
+          git clone --depth 1 https://github.com/ps5-payload-dev/sdk.git \
+            .deps/ps5-payload-sdk
+          echo "PS5_SDK=$PWD/.deps/ps5-payload-sdk" >> $GITHUB_ENV
 
-      # Reuses the built third-party libs across runs; delete the cache to
-      # force a rebuild after changing a library version in DEPENDENCIES.md.
-      - name: Cache third-party static libs (libdave, mlspp, BoringSSL, Opus)
-        uses: actions/cache@v4
-        with:
-          path: ~/dave-ps5-test/prefix
-          key: dave-libs-${{ runner.os }}-v1
-
-      - name: Build third-party static libs (probes/build_dave_test.sh)
-        env:
-          LLVM_CONFIG: ${{ env.LLVM_CONFIG }}
+      - name: Build h264bsd (decoder H.264 Main/CABAC -> YUV420p)
         run: |
-          export LLVM_CONFIG="${LLVM_CONFIG:-$(command -v llvm-config-18 || command -v llvm-config || true)}"
-          bash probes/build_dave_test.sh
+          set -euo pipefail
+          H264BSD_DIR=.deps/h264bsd
+          git clone --depth 1 https://github.com/guerrerocarlos/h264bsd.git "$H264BSD_DIR"
+          cd "$H264BSD_DIR"
+          source "$PS5_SDK/toolchain/prospero.sh"
+          export CC=prospero-clang
+          export AR=prospero-ar
+          export RANLIB=prospero-ranlib
+          make -C src -j$(nproc) libh264bsd.a CC="$CC" AR="$AR" RANLIB="$RANLIB"
+          mkdir -p "$GITHUB_WORKSPACE/.deps/local/lib"
+          cp src/libh264bsd.a "$GITHUB_WORKSPACE/.deps/local/lib/"
+          cp -r src/*.h "$GITHUB_WORKSPACE/.deps/local/lib/" 2>/dev/null || true
 
-      - name: Build payload (src/build_payload.sh, with prospero-strip --strip-debug)
+      - name: Build OpenH264 (encoder Constrained Baseline / CAVLC)
         run: |
-          export LLVM_CONFIG="${LLVM_CONFIG:-$(command -v llvm-config-18 || command -v llvm-config || true)}"
-          bash src/build_payload.sh
+          set -euo pipefail
+          OH264_DIR=.deps/openh264
+          git clone --depth 1 --branch v2.6.0 \
+            https://github.com/cisco/openh264.git "$OH264_DIR"
+          cd "$OH264_DIR"
+          source "$PS5_SDK/toolchain/prospero.sh"
+          export CC=prospero-clang
+          export CXX=prospero-clang++
+          export AR=prospero-ar
+          export RANLIB=prospero-ranlib
+          make -j$(nproc) \
+            OS=freebsd \
+            ARCH=x86_64 \
+            CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
+            ENABLEASM=No \
+            BUILDTYPE=Release
+          mkdir -p "$GITHUB_WORKSPACE/.deps/local/lib"
+          cp libopenh264.a "$GITHUB_WORKSPACE/.deps/local/lib/"
+          cp -r codec/api/svc "$GITHUB_WORKSPACE/.deps/local/include/openh264"
 
-      - name: Verify ELF
+      - name: Build ps5-discord-ng payload
         run: |
-          file out/ps5-discord-ng.elf
-          ls -lh out/ps5-discord-ng.elf
-
-      - name: Upload ps5-discord-ng.elf artifact
+          set -euo pipefail
+          source "$PS5_SDK/toolchain/prospero.sh"
+          export CC=prospero-clang
+          export CXX=prospero-clang++
+          export AR=prospero-ar
+          export RANLIB=prospero-ranlib
+          export CFLAGS="-I$GITHUB_WORKSPACE/.deps/local/include \
+                         -I$GITHUB_WORKSPACE/.deps/local/include/openh264 \
+                         -I$GITHUB_WORKSPACE/.deps/local/lib"
+          export LDFLAGS="-L$GITHUB_WORKSPACE/.deps/local/lib"
+          make -j$(nproc) \
+            CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
+            CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" \
+            LDLIBS="-lh264bsd -lopenh264"
+      - name: Upload ELF
         uses: actions/upload-artifact@v4
         with:
-          name: ps5-discord-ng-elf
-          path: out/ps5-discord-ng.elf
-          if-no-files-found: error
-          
+          name: ps5-discord-ng.elf
+          path: ps5-discord-ng.elf
