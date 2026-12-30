@@ -19,13 +19,15 @@ jobs:
           sudo apt-get install -y \
             clang-18 lld-18 llvm-18 \
             make cmake ninja-build pkg-config \
-            git curl xz-utils python3
+            git curl wget xz-utils python3
 
-      - name: Fetch PS5 Payload SDK
+      - name: Install PS5 Payload SDK
         run: |
-          git clone --depth 1 https://github.com/ps5-payload-dev/sdk.git \
-            .deps/ps5-payload-sdk
-          echo "PS5_SDK=$PWD/.deps/ps5-payload-sdk" >> $GITHUB_ENV
+          set -euo pipefail
+          wget -q https://github.com/ps5-payload-dev/pacbrew-repo/releases/latest/download/ps5-payload-dev.tar.gz
+          sudo tar xf ps5-payload-dev.tar.gz -C /
+          echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> $GITHUB_ENV
+          test -f /opt/ps5-payload-sdk/toolchain/prospero.sh
 
       - name: Build h264bsd (decoder H.264 Main/CABAC -> YUV420p)
         run: |
@@ -33,7 +35,7 @@ jobs:
           H264BSD_DIR=.deps/h264bsd
           git clone --depth 1 https://github.com/guerrerocarlos/h264bsd.git "$H264BSD_DIR"
           cd "$H264BSD_DIR"
-          source "$PS5_SDK/toolchain/prospero.sh"
+          source /opt/ps5-payload-sdk/toolchain/prospero.sh
           export CC=prospero-clang
           export AR=prospero-ar
           export RANLIB=prospero-ranlib
@@ -49,7 +51,7 @@ jobs:
           git clone --depth 1 --branch v2.6.0 \
             https://github.com/cisco/openh264.git "$OH264_DIR"
           cd "$OH264_DIR"
-          source "$PS5_SDK/toolchain/prospero.sh"
+          source /opt/ps5-payload-sdk/toolchain/prospero.sh
           export CC=prospero-clang
           export CXX=prospero-clang++
           export AR=prospero-ar
@@ -67,7 +69,7 @@ jobs:
       - name: Build ps5-discord-ng payload
         run: |
           set -euo pipefail
-          source "$PS5_SDK/toolchain/prospero.sh"
+          source /opt/ps5-payload-sdk/toolchain/prospero.sh
           export CC=prospero-clang
           export CXX=prospero-clang++
           export AR=prospero-ar
@@ -80,6 +82,7 @@ jobs:
             CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
             CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" \
             LDLIBS="-lh264bsd -lopenh264"
+
       - name: Upload ELF
         uses: actions/upload-artifact@v4
         with:
