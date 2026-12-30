@@ -157,9 +157,12 @@ jobs:
           REAL_PREFIX="$HOME/dave-ps5-test/prefix"
 
           # CMake prepends CMAKE_SYSROOT to CMAKE_INSTALL_PREFIX.
-          # Prepare SYSROOT_PREFIX for CMake installs, then copy to REAL_PREFIX.
+          # Prepare SYSROOT_PREFIX with the RUNNER as owner (chown, not chmod),
+          # because CMake's file(INSTALL) does a chmod on the target dir and
+          # chmod fails unless the runner owns it.
           sudo mkdir -p "$SYSROOT_PREFIX/include" "$SYSROOT_PREFIX/lib" "$SYSROOT_PREFIX/share"
-          sudo chmod -R a+rwX "$SYSROOT_PREFIX"
+          sudo chown -R "$(id -u):$(id -g)" "$SYSROOT_PREFIX"
+          sudo chmod -R u+rwX "$SYSROOT_PREFIX"
           mkdir -p "$REAL_PREFIX/include" "$REAL_PREFIX/lib" "$REAL_PREFIX/share"
 
           echo "=== prefix layout ==="
