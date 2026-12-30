@@ -100,9 +100,23 @@ jobs:
             ENABLEASM=No \
             BUILDTYPE=Release
 
+          if ! make libopenh264.a \
+            OS=linux \
+            ARCH=x86_64 \
+            CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
+            ENABLEASM=No \
+            BUILDTYPE=Release; then
+            echo "[openh264] libopenh264.a target falhou; criando manualmente"
+            find codec -name '*.o' | xargs "$AR" rcs libopenh264.a
+          fi
+
+          ls -la libopenh264.a
+
           mkdir -p "$GITHUB_WORKSPACE/.deps/local/lib"
           cp libopenh264.a "$GITHUB_WORKSPACE/.deps/local/lib/"
-          cp -r codec/api/svc "$GITHUB_WORKSPACE/.deps/local/include/openh264"
+
+          mkdir -p "$GITHUB_WORKSPACE/.deps/local/include/openh264"
+          cp codec/api/wels/*.h "$GITHUB_WORKSPACE/.deps/local/include/openh264/"
 
       - name: Build ps5-discord-ng payload
         run: |
