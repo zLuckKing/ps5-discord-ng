@@ -67,7 +67,7 @@ jobs:
           REAL=/opt/ps5-payload-sdk/bin/prospero-clang.real
           WS="$GITHUB_WORKSPACE"
           INCS=(-I"$WS/.deps/local/include" -I"$WS/.deps/local/include/openh264")
-          LIBS=(-L"$WS/.deps/local/lib" -lopenh264 -lstdc++ -lpthread -lm)
+          LIBS=(-L"$WS/.deps/local/lib" -lopenh264 -lpthread -lm)
           has_c=0
           for a in "$@"; do [[ "$a" == "-c" ]] && has_c=1 && break; done
           if [ "$has_c" = "1" ]; then
