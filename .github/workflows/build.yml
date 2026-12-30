@@ -35,10 +35,12 @@ jobs:
           H264BSD_DIR=.deps/h264bsd
           git clone --depth 1 https://github.com/guerrerocarlos/h264bsd.git "$H264BSD_DIR"
           cd "$H264BSD_DIR"
+
+          export PATH="/opt/ps5-payload-sdk/bin:$PATH"
           source /opt/ps5-payload-sdk/toolchain/prospero.sh
-          export CC=prospero-clang
-          export AR=prospero-ar
-          export RANLIB=prospero-ranlib
+          export CC=/opt/ps5-payload-sdk/bin/prospero-clang
+          export AR=/opt/ps5-payload-sdk/bin/prospero-ar
+          export RANLIB=/opt/ps5-payload-sdk/bin/prospero-ranlib
 
           OBJDIR=build_ps5
           mkdir -p "$OBJDIR"
@@ -61,17 +63,21 @@ jobs:
           git clone --depth 1 --branch v2.6.0 \
             https://github.com/cisco/openh264.git "$OH264_DIR"
           cd "$OH264_DIR"
+
+          export PATH="/opt/ps5-payload-sdk/bin:$PATH"
           source /opt/ps5-payload-sdk/toolchain/prospero.sh
-          export CC=prospero-clang
-          export CXX=prospero-clang++
-          export AR=prospero-ar
-          export RANLIB=prospero-ranlib
+          export CC=/opt/ps5-payload-sdk/bin/prospero-clang
+          export CXX=/opt/ps5-payload-sdk/bin/prospero-clang++
+          export AR=/opt/ps5-payload-sdk/bin/prospero-ar
+          export RANLIB=/opt/ps5-payload-sdk/bin/prospero-ranlib
+
           make -j$(nproc) \
             OS=freebsd \
             ARCH=x86_64 \
             CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
             ENABLEASM=No \
             BUILDTYPE=Release
+
           mkdir -p "$GITHUB_WORKSPACE/.deps/local/lib"
           cp libopenh264.a "$GITHUB_WORKSPACE/.deps/local/lib/"
           cp -r codec/api/svc "$GITHUB_WORKSPACE/.deps/local/include/openh264"
@@ -79,11 +85,12 @@ jobs:
       - name: Build ps5-discord-ng payload
         run: |
           set -euo pipefail
+          export PATH="/opt/ps5-payload-sdk/bin:$PATH"
           source /opt/ps5-payload-sdk/toolchain/prospero.sh
-          export CC=prospero-clang
-          export CXX=prospero-clang++
-          export AR=prospero-ar
-          export RANLIB=prospero-ranlib
+          export CC=/opt/ps5-payload-sdk/bin/prospero-clang
+          export CXX=/opt/ps5-payload-sdk/bin/prospero-clang++
+          export AR=/opt/ps5-payload-sdk/bin/prospero-ar
+          export RANLIB=/opt/ps5-payload-sdk/bin/prospero-ranlib
           export CFLAGS="-I$GITHUB_WORKSPACE/.deps/local/include \
                          -I$GITHUB_WORKSPACE/.deps/local/include/openh264 \
                          -I$GITHUB_WORKSPACE/.deps/local/lib"
