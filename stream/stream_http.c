@@ -1,4 +1,5 @@
 #include "stream_http.h"
+#include "socks5.h"
 #include "stream_gw.h"
 #include "stream_log.h"
 #include "update_check.h"
@@ -166,9 +167,25 @@ static void handle_client(int cfd) {
     ssize_t n = recv(cfd, req, sizeof(req) - 1, 0);
     if (n <= 0) { close(cfd); return; }
     req[n] = '\0';
+    char *clh = strcasestr(req, "Content-Length:");
+    if (clh) {
+        long want = strtol(clh + 15, NULL, 10);
+        char *sep = strstr(req, "\r\n\r\n");
+        if (sep && want > 0 && want < (long)sizeof(req) - (long)(sep + 4 - req)) {
+            size_t have = (size_t)(req + n - (sep + 4));
+            while (have < (size_t)want) {
+                ssize_t more = recv(cfd, req + n, sizeof(req) - (size_t)n - 1, 0);
+                if (more <= 0) break;
+                n += more; have += (size_t)more; req[n] = '\0';
+            }
+        }
+    }
 
     char method[16] = {0}, path[256] = {0};
     sscanf(req, "%15s %255s", method, path);
+
+    char *body = strstr(req, "\r\n\r\n");
+    if (body) body += 4; else body = req + n;
 
     if (strcmp(method, "OPTIONS") == 0) {
         send_http(cfd, 204, "text/plain", "", 0);
@@ -242,6 +259,30 @@ static void handle_client(int cfd) {
             ui.update_available ? "true" : "false",
             ui.latest_version, ui.latest_tag, ui.release_url);
         send_http(cfd, 200, "application/json", json_buf, (size_t)jlen);
+    } else if (strcmp(path, "/api/socks5") == 0 || strncmp(path, "/api/socks5?", 12) == 0) {
+        socks5_config_t pc;
+        socks5_config_get(&pc);
+        if (strcmp(method, "POST") == 0) {
+            char host[128], user[128], pass[128];
+            parse_qstr(body, "host", host, sizeof(host));
+            parse_qstr(body, "user", user, sizeof(user));
+            parse_qstr(body, "pass", pass, sizeof(pass));
+            if (host[0]) snprintf(pc.host, sizeof(pc.host), "%s", host);
+            uint32_t requested_port = parse_qparam(body, "port", pc.port);
+            if (requested_port > 0 && requested_port <= 65535) pc.port = (uint16_t)requested_port;
+            else if (strstr(body, "port=")) pc.port = 0;
+            if (strstr(body, "enabled=")) pc.enabled = parse_qparam(body, "enabled", 0) ? 1 : 0;
+            if (strstr(body, "fallback=")) pc.fallback_direct = parse_qparam(body, "fallback", 1) ? 1 : 0;
+            if (strstr(body, "user=")) snprintf(pc.username, sizeof(pc.username), "%s", user);
+            if (strstr(body, "pass=")) snprintf(pc.password, sizeof(pc.password), "%s", pass);
+            int ok = pc.host[0] && pc.port && pc.port <= 65535 && socks5_config_set(&pc) == 0;
+            send_http(cfd, ok ? 200 : 400, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}", ok ? 11 : 12);
+        } else {
+            char resp[384];
+            int z = snprintf(resp, sizeof(resp), "{\"enabled\":%s,\"fallback_direct\":%s,\"host\":\"%s\",\"port\":%u,\"auth\":%s}",
+                pc.enabled ? "true" : "false", pc.fallback_direct ? "true" : "false", pc.host, (unsigned)pc.port, pc.username[0] ? "true" : "false");
+            send_http(cfd, 200, "application/json", resp, (size_t)z);
+        }
     } else if (strncmp(path, "/api/toggle", 11) == 0) {
         stream_status_t st;
         stream_gw_get_status(&st);
@@ -289,6 +330,10 @@ static void handle_client(int cfd) {
         int rc = stream_gw_request_start(w, h, fps, bps);
         const char *resp = (rc == 0) ? "{\"ok\":true}" : "{\"ok\":false}";
         send_http(cfd, 200, "application/json", resp, strlen(resp));
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/keyframe") == 0) {
+        int ok = stream_gw_force_keyframe() == 0;
+        const char *resp = ok ? "{\"ok\":true}" : "{\"ok\":false}";
+        send_http(cfd, ok ? 200 : 409, "application/json", resp, strlen(resp));
     } else if (strncmp(path, "/api/stop", 9) == 0) {
         stream_gw_request_stop();
         send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);

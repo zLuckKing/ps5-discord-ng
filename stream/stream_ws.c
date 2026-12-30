@@ -1,6 +1,7 @@
 #include "stream_ws.h"
 #include "stream_log.h"
 #include "discord_ident.h"
+#include "socks5.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -136,6 +137,34 @@ static void b64_encode_16(const uint8_t in[16], char out[25]) {
 /* TCP connect + TLS handshake to host:port. Logs failures with `tag`. */
 static int tls_open(const char *tag, const char *host, uint16_t port,
                     int *out_fd, SSL_CTX **out_ctx, SSL **out_ssl) {
+    socks5_config_t proxy_cfg;
+    socks5_config_get(&proxy_cfg);
+    if (proxy_cfg.enabled) {
+        int pfd = socks5_tcp_connect(host, port);
+        if (pfd >= 0) {
+            int one = 1;
+            setsockopt(pfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+            setsockopt(pfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(pfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            SSL_CTX *pctx = SSL_CTX_new(TLS_client_method());
+            if (!pctx) { close(pfd); return -1; }
+            SSL_CTX_set_verify(pctx, SSL_VERIFY_NONE, NULL);
+            SSL *pssl = SSL_new(pctx);
+            if (!pssl) { SSL_CTX_free(pctx); close(pfd); return -1; }
+            SSL_set_tlsext_host_name(pssl, host);
+            SSL_set_fd(pssl, pfd);
+            if (SSL_connect(pssl) != 1) { SSL_free(pssl); SSL_CTX_free(pctx); close(pfd); return -1; }
+            *out_fd=pfd; *out_ctx=pctx; *out_ssl=pssl;
+            slog("[%s] SOCKS5 connected to %s:%u\n",tag,host,(unsigned)port);
+            return 0;
+        }
+        if (!proxy_cfg.fallback_direct) {
+            slog("[%s] SOCKS5 CONNECT failed; direct fallback disabled\n",tag);
+            return -1;
+        }
+        slog("[%s] SOCKS5 CONNECT failed; falling back to direct\n",tag);
+    }
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;

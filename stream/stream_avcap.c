@@ -145,7 +145,7 @@ struct stream_avcap {
     int ra_started;
     int use_rp4k;
     int have_enc_mem;
-    uint32_t v_frames;
+    uint64_t last_idr_ms; /* last IDR seen or requested */
     uint8_t enc_mem[0x50];
 
     /* Cached SPS / PPS (raw NAL bytes without start code) */
@@ -629,7 +629,8 @@ void stream_avcap_close(stream_avcap_t *c) {
 
 void stream_avcap_request_keyframe(stream_avcap_t *c) {
     if (c && c->v_started && c->vh) {
-        g_av.RequestKeyFrame(c->vh);
+        int rc = g_av.RequestKeyFrame(c->vh);
+        if (rc < 0) slog("[avcap] RequestKeyFrame failed: %#x\n", rc);
     }
 }
 
@@ -690,16 +691,6 @@ int stream_avcap_read_video(stream_avcap_t *c,
     }
     if (n < 0) return n;
 
-    /* Remote Play's default config only emits an initial IDR, so request a
-     * periodic keyframe every ~2 s in addition to RTCP PLI/FIR. */
-    if (c->use_rp4k) {
-        uint32_t interval = (c->cfg.fps >= 60) ? 120u : 60u;
-        if (++c->v_frames >= interval) {
-            c->v_frames = 0;
-            g_av.RequestKeyFrame(c->vh);
-        }
-    }
-
     /* Keyframe = the first slice NAL is IDR (type 5). The info flag at +0x14 is
      * not reliable: on the full-screen source it was set on every frame. */
     int key = 0;
@@ -712,6 +703,14 @@ int stream_avcap_read_video(stream_avcap_t *c,
     }
     if (is_keyframe) *is_keyframe = key;
     if (pts_us) *pts_us = get64(info + 0x00);
+    uint64_t now = mono_ms();
+    if (key) c->last_idr_ms = now;
+    /* This read path is shared by 720p, 1080p and Remote Play 1440p/4K.
+     * Request an IDR at least every 2000 ms regardless of capture source. */
+    if (!key && now - c->last_idr_ms >= 2000u) {
+        c->last_idr_ms = now;
+        stream_avcap_request_keyframe(c);
+    }
 
     size_t pos = 0;
     if (key && !starts_with_sps(c->vbuf, (size_t)n) && c->sps_len > 0 && c->pps_len > 0) {
