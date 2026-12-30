@@ -792,7 +792,7 @@ int stream_avcap_read_video(stream_avcap_t *c,
     if (is_keyframe) *is_keyframe = key;
     if (pts_us) *pts_us = get64(info + 0x00);
     if (key) c->last_idr_ms = now;
-    if (!key && now - c->last_idr_ms >= AVCAP_IDR_INTERVAL) {
+    if (!key && now - c->last_idr_ms >= 2000u) {
         c->last_idr_ms = now;
         stream_avcap_request_keyframe(c);
     }
