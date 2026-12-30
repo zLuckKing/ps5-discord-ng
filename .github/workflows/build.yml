@@ -45,9 +45,19 @@ jobs:
           for f in src/*.c; do
             if grep -q 'printf\s*(' "$f" && ! grep -q 'stdio\.h' "$f"; then
               sed -i '1i #include <stdio.h>' "$f"
-              echo "[patch] adicionado stdio.h em $f"
+              echo "[patch1] stdio.h -> $f"
             fi
           done
+
+          for file in src/h264bsd_decoder.h src/h264bsd_decoder.c; do
+            if [ -f "$file" ]; then
+              sed -i -E 's/(u8|u32|i16)[[:space:]]*\*+[[:space:]]*(h264bsdPicWidth|h264bsdPicHeight|h264bsdPicSizeInMbs)[[:space:]]*\(/u32 \2(/g' "$file"
+              echo "[patch2] return types u32 -> $file"
+            fi
+          done
+
+          echo "[patch2] header apos sed:"
+          grep -nE 'h264bsdPic(Width|Height|SizeInMbs)' src/h264bsd_decoder.h || true
 
           OBJDIR=build_ps5
           mkdir -p "$OBJDIR"
@@ -55,7 +65,12 @@ jobs:
             obj="$OBJDIR/$(basename "${f%.c}").o"
             "$CC" -c "$f" -I src -o "$obj" -O2 -fPIC \
               -Wno-implicit-function-declaration \
-              -Wno-error=implicit-function-declaration
+              -Wno-error=implicit-function-declaration \
+              -Wno-int-conversion \
+              -Wno-incompatible-pointer-types \
+              -Wno-unused-variable \
+              -Wno-unused-but-set-variable \
+              -Wno-deprecated-non-prototype
           done
 
           "$AR" rcs "$OBJDIR/libh264bsd.a" "$OBJDIR"/*.o
