@@ -64,6 +64,8 @@ static int pending_take(stream_dave_t *d, uint16_t id, uint16_t *out_ver) {
 }
 
 static void update_encryptor_ratchet_locked(stream_dave_t *d, uint16_t ver) {
+    if (d->video_ssrc) daveEncryptorAssignSsrcToCodec(d->enc, d->video_ssrc, DAVE_CODEC_H264);
+    if (d->audio_ssrc) daveEncryptorAssignSsrcToCodec(d->enc, d->audio_ssrc, DAVE_CODEC_OPUS);
     if (ver == 0) {
         daveEncryptorSetPassthroughMode(d->enc, true);
         d->active_version = 0;
