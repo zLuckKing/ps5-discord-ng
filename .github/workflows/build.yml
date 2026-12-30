@@ -19,8 +19,7 @@ jobs:
           sudo apt-get install -y \
             clang-18 lld-18 llvm-18 \
             make cmake ninja-build pkg-config \
-            git curl wget xz-utils python3 \
-            nasm
+            git curl wget xz-utils python3 nasm
 
       - name: Install PS5 Payload SDK
         run: |
@@ -30,55 +29,7 @@ jobs:
           echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> $GITHUB_ENV
           test -f /opt/ps5-payload-sdk/toolchain/prospero.sh
 
-      - name: Build h264bsd (manual compile, sem Makefile)
-        run: |
-          set -euo pipefail
-          H264BSD_DIR=.deps/h264bsd
-          git clone --depth 1 https://github.com/guerrerocarlos/h264bsd.git "$H264BSD_DIR"
-          cd "$H264BSD_DIR"
-
-          export PATH="/opt/ps5-payload-sdk/bin:$PATH"
-          source /opt/ps5-payload-sdk/toolchain/prospero.sh
-          export CC=/opt/ps5-payload-sdk/bin/prospero-clang
-          export AR=/opt/ps5-payload-sdk/bin/prospero-ar
-          export RANLIB=/opt/ps5-payload-sdk/bin/prospero-ranlib
-
-          for f in src/*.c; do
-            if grep -q 'printf\s*(' "$f" && ! grep -q 'stdio\.h' "$f"; then
-              sed -i '1i #include <stdio.h>' "$f"
-              echo "[patch1] stdio.h -> $f"
-            fi
-          done
-
-          for file in src/h264bsd_decoder.h src/h264bsd_decoder.c; do
-            if [ -f "$file" ]; then
-              sed -i -E 's/(u8|u32|i16)[[:space:]]*\*+[[:space:]]*(h264bsdPicWidth|h264bsdPicHeight|h264bsdPicSizeInMbs)[[:space:]]*\(/u32 \2(/g' "$file"
-              echo "[patch2] return types u32 -> $file"
-            fi
-          done
-
-          OBJDIR=build_ps5
-          mkdir -p "$OBJDIR"
-          for f in src/*.c; do
-            obj="$OBJDIR/$(basename "${f%.c}").o"
-            "$CC" -c "$f" -I src -o "$obj" -O2 -fPIC \
-              -Wno-implicit-function-declaration \
-              -Wno-error=implicit-function-declaration \
-              -Wno-int-conversion \
-              -Wno-incompatible-pointer-types \
-              -Wno-unused-variable \
-              -Wno-unused-but-set-variable \
-              -Wno-deprecated-non-prototype
-          done
-
-          "$AR" rcs "$OBJDIR/libh264bsd.a" "$OBJDIR"/*.o
-          "$RANLIB" "$OBJDIR/libh264bsd.a"
-
-          mkdir -p "$GITHUB_WORKSPACE/.deps/local/lib"
-          cp "$OBJDIR/libh264bsd.a" "$GITHUB_WORKSPACE/.deps/local/lib/"
-          cp src/*.h "$GITHUB_WORKSPACE/.deps/local/lib/" 2>/dev/null || true
-
-      - name: Build OpenH264 (encoder Constrained Baseline / CAVLC)
+      - name: Build OpenH264 (decoder + encoder, Main/CABAC -> Constrained Baseline/CAVLC)
         run: |
           set -euo pipefail
           OH264_DIR=.deps/openh264
@@ -94,73 +45,81 @@ jobs:
           export RANLIB=/opt/ps5-payload-sdk/bin/prospero-ranlib
 
           make -j$(nproc) \
-            OS=linux \
-            ARCH=x86_64 \
+            OS=linux ARCH=x86_64 \
             CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
-            ENABLEASM=No \
-            BUILDTYPE=Release
+            ENABLEASM=No BUILDTYPE=Release
 
           if ! make libopenh264.a \
-            OS=linux \
-            ARCH=x86_64 \
+            OS=linux ARCH=x86_64 \
             CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
-            ENABLEASM=No \
-            BUILDTYPE=Release; then
+            ENABLEASM=No BUILDTYPE=Release; then
             echo "[openh264] libopenh264.a target falhou; criando manualmente"
             find codec -name '*.o' | xargs "$AR" rcs libopenh264.a
           fi
 
           ls -la libopenh264.a
-
-          mkdir -p "$GITHUB_WORKSPACE/.deps/local/lib"
+          mkdir -p "$GITHUB_WORKSPACE/.deps/local/lib" \
+                   "$GITHUB_WORKSPACE/.deps/local/include/openh264"
           cp libopenh264.a "$GITHUB_WORKSPACE/.deps/local/lib/"
-
-          mkdir -p "$GITHUB_WORKSPACE/.deps/local/include/openh264"
           cp codec/api/wels/*.h "$GITHUB_WORKSPACE/.deps/local/include/openh264/"
+
+      - name: Install compiler wrappers (auto-inject -I/-L/-l)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/shims
+
+          cat > /tmp/shims/prospero-clang <<'WRAPPER_EOF'
+          #!/bin/bash
+          REAL=/opt/ps5-payload-sdk/bin/prospero-clang.real
+          WS="$GITHUB_WORKSPACE"
+          INCS=(-I"$WS/.deps/local/include" -I"$WS/.deps/local/include/openh264")
+          LIBS=(-L"$WS/.deps/local/lib" -lopenh264 -lstdc++ -lpthread -lm)
+          has_c=0
+          for a in "$@"; do [[ "$a" == "-c" ]] && has_c=1 && break; done
+          if [ "$has_c" = "1" ]; then
+            exec "$REAL" "${INCS[@]}" "$@"
+          else
+            exec "$REAL" "${INCS[@]}" "$@" "${LIBS[@]}"
+          fi
+          WRAPPER_EOF
+
+          sed 's|/opt/ps5-payload-sdk/bin/prospero-clang\b|/opt/ps5-payload-sdk/bin/prospero-clang++|' \
+            /tmp/shims/prospero-clang > /tmp/shims/prospero-clang++
+
+          chmod +x /tmp/shims/prospero-clang /tmp/shims/prospero-clang++
+
+          # Substitui os binarios reais pelos wrappers. Assim qualquer
+          # chamada (env var, PATH ou path hardcoded) passa pelo wrapper.
+          sudo mv /opt/ps5-payload-sdk/bin/prospero-clang \
+                  /opt/ps5-payload-sdk/bin/prospero-clang.real
+          sudo mv /opt/ps5-payload-sdk/bin/prospero-clang++ \
+                  /opt/ps5-payload-sdk/bin/prospero-clang++.real
+          sudo ln -sf /tmp/shims/prospero-clang   /opt/ps5-payload-sdk/bin/prospero-clang
+          sudo ln -sf /tmp/shims/prospero-clang++ /opt/ps5-payload-sdk/bin/prospero-clang++
+
+          # Cinto de seguranca: tambem aponta env vars pro wrapper
+          echo "CC=/tmp/shims/prospero-clang"       >> $GITHUB_ENV
+          echo "CXX=/tmp/shims/prospero-clang++"    >> $GITHUB_ENV
+          echo "AR=/opt/ps5-payload-sdk/bin/prospero-ar"     >> $GITHUB_ENV
+          echo "RANLIB=/opt/ps5-payload-sdk/bin/prospero-ranlib" >> $GITHUB_ENV
 
       - name: Build ps5-discord-ng payload
         run: |
           set -euo pipefail
           export PATH="/opt/ps5-payload-sdk/bin:$PATH"
           source /opt/ps5-payload-sdk/toolchain/prospero.sh
-          export CC=/opt/ps5-payload-sdk/bin/prospero-clang
-          export CXX=/opt/ps5-payload-sdk/bin/prospero-clang++
-          export AR=/opt/ps5-payload-sdk/bin/prospero-ar
-          export RANLIB=/opt/ps5-payload-sdk/bin/prospero-ranlib
-          export CFLAGS="-I$GITHUB_WORKSPACE/.deps/local/include \
-                         -I$GITHUB_WORKSPACE/.deps/local/include/openh264 \
-                         -I$GITHUB_WORKSPACE/.deps/local/lib"
-          export LDFLAGS="-L$GITHUB_WORKSPACE/.deps/local/lib"
-          export LDLIBS="-lh264bsd -lopenh264 -lstdc++ -lm"
 
-          echo "=== Working dir: $(pwd) ==="
-          echo "=== Repo root files ==="
-          ls -la
+          # C_INCLUDE_PATH / LIBRARY_PATH tambem ajudam (redundante, mas inofensivo)
+          export C_INCLUDE_PATH="$GITHUB_WORKSPACE/.deps/local/include/openh264:$GITHUB_WORKSPACE/.deps/local/include:$GITHUB_WORKSPACE/.deps/local/lib"
+          export CPLUS_INCLUDE_PATH="$C_INCLUDE_PATH"
+          export LIBRARY_PATH="$GITHUB_WORKSPACE/.deps/local/lib"
 
-          if [ -f "src/build_payload.sh" ]; then
-            echo "=== HEAD de src/build_payload.sh ==="
-            head -50 src/build_payload.sh
-            echo "=== Executando src/build_payload.sh ==="
-            chmod +x src/build_payload.sh
-            bash src/build_payload.sh
-          elif [ -f "build.sh" ]; then
-            echo "=== HEAD de build.sh ==="
-            head -50 build.sh
-            chmod +x build.sh
-            bash build.sh
-          elif [ -f "Makefile" ]; then
-            echo "=== Executando make ==="
-            make -j$(nproc) \
-              CC="$CC" CXX="$CXX" AR="$AR" RANLIB="$RANLIB" \
-              CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" LDLIBS="$LDLIBS"
-          elif [ -f "CMakeLists.txt" ]; then
-            cmake -B build -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX"
-            cmake --build build -j$(nproc)
-          else
-            echo "=== ERRO: nenhum script de build encontrado ==="
-            find . -maxdepth 3 \( -name 'Makefile' -o -name 'build*.sh' -o -name 'CMakeLists.txt' \) 2>/dev/null
-            exit 1
-          fi
+          # Belt-and-suspenders: copia os headers para dentro de stream/
+          cp "$GITHUB_WORKSPACE/.deps/local/include/openh264/"*.h stream/ 2>/dev/null || true
+
+          echo "=== Executando src/build_payload.sh ==="
+          chmod +x src/build_payload.sh
+          bash src/build_payload.sh
 
           echo "=== ELFs gerados ==="
           find . -maxdepth 3 -name '*.elf' -exec ls -la {} \;
