@@ -162,10 +162,6 @@ jobs:
 
           mkdir -p "$REAL_PREFIX/include" "$REAL_PREFIX/lib" "$REAL_PREFIX/share"
 
-          # CMake prepends CMAKE_SYSROOT to CMAKE_INSTALL_PREFIX. Make
-          # SYSROOT_PREFIX a symlink to REAL_PREFIX so that "install" writes
-          # land directly in REAL_PREFIX. This also makes find_package()
-          # immediately see the installed config files (no post-build copy).
           sudo mkdir -p "$(dirname "$SYSROOT_PREFIX")"
           sudo chown "$(id -u):$(id -g)" "$(dirname "$SYSROOT_PREFIX")"
           if [ -d "$SYSROOT_PREFIX" ] && [ ! -L "$SYSROOT_PREFIX" ]; then
@@ -197,11 +193,33 @@ jobs:
           echo "=== Executando src/build_payload.sh ==="
           chmod +x src/build_payload.sh
           bash src/build_payload.sh
-          echo "=== ELFs gerados ==="
-          find . -maxdepth 3 -name '*.elf' -exec ls -la {} \;
+          echo "=== ELFs gerados (find) ==="
+          find . -name '*.elf' -exec ls -la {} \; 2>/dev/null || true
+          echo "=== all files created by build_payload.sh ==="
+          find . -maxdepth 3 -newer src/build_payload.sh \
+                -not -path './.deps/*' -not -path './.git/*' \
+                -not -path './node_modules/*' \
+                -type f 2>/dev/null | head -40 || true
+
+      - name: Locate ELFs
+        run: |
+          echo "=== ALL .elf files in workspace ==="
+          find . -name '*.elf' -not -path './.deps/*' -not -path './.git/*' \
+                -exec ls -la {} \; 2>/dev/null || echo "(no .elf found)"
+          echo "=== ALL files in repo root ==="
+          ls -la
+          echo "=== newest 30 files (any extension) ==="
+          find . -maxdepth 4 -type f -newer src/build_payload.sh \
+                -not -path './.deps/*' -not -path './.git/*' \
+                2>/dev/null | head -30 || true
 
       - name: Upload ELF
         uses: actions/upload-artifact@v4
         with:
-          name: ps5-discord-ng.elf
-          path: ps5-discord-ng.elf
+          name: ps5-discord-ng-elf
+          path: |
+            **/*.elf
+            **/ps5-discord-ng
+            !**/.deps/**
+            !**/.git/**
+          if-no-files-found: warn
